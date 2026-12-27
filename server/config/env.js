@@ -61,6 +61,10 @@ export function loadEnv(overrides = null) {
   if (cached && !overrides) return cached;
   const raw = { ...process.env, ...(overrides || {}) };
 
+  if (!raw.APP_BASE_URL && raw.RENDER_EXTERNAL_URL) {
+    raw.APP_BASE_URL = raw.RENDER_EXTERNAL_URL;
+  }
+
   // In development/test, synthesize safe ephemeral secrets if omitted so local checks work;
   // in production, require explicit secrets.
   if ((raw.NODE_ENV || 'development') !== 'production') {

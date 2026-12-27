@@ -12,7 +12,8 @@ import apiRoutes from './routes/api.js';
 import publicRoutes from './routes/public.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FRONTEND_DIST = path.resolve(__dirname, '../frontend/dist');
+export const FRONTEND_DIST = path.resolve(__dirname, '../frontend/dist');
+export const FRONTEND_INDEX = path.join(FRONTEND_DIST, 'index.html');
 
 export function createApp() {
   const app = express();
@@ -55,16 +56,34 @@ export function createApp() {
   app.use('/api/auth', authRoutes);
   app.use('/api', apiRoutes);
 
-  // Serve built frontend if present
-  if (fs.existsSync(FRONTEND_DIST)) {
-    app.use(express.static(FRONTEND_DIST, { maxAge: '1h', index: false }));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/') || req.path.startsWith('/contract/') || req.path.startsWith('/unsubscribe')) {
-        return next();
-      }
-      res.sendFile(path.join(FRONTEND_DIST, 'index.html'));
-    });
-  }
+  // Return JSON 404 for any unmatched /api route before SPA fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
+  // Serve Vite React production assets from frontend/dist
+  app.use(express.static(FRONTEND_DIST, { maxAge: '1h', index: false }));
+
+  // Express 4 catch-all SPA fallback for all non-API GET routes
+  app.get('*', (req, res, next) => {
+    if (
+      req.path === '/api' ||
+      req.path.startsWith('/api/') ||
+      req.path === '/contract' ||
+      req.path.startsWith('/contract/') ||
+      req.path === '/unsubscribe'
+    ) {
+      return next();
+    }
+    if (!fs.existsSync(FRONTEND_INDEX)) {
+      return res
+        .status(503)
+        .type('text/plain')
+        .send('Frontend build not found (frontend/dist/index.html missing). Run "npm install && npm run build" in your Render Build Command.');
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(FRONTEND_INDEX);
+  });
 
   // Centralized error handler
   app.use((err, _req, res, _next) => {
