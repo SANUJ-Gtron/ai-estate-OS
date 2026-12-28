@@ -1,7 +1,14 @@
 import { query } from '../db/pool.js';
 import { loadEnv } from '../config/env.js';
 import { signUnsubscribeToken } from '../lib/security.js';
-import { getSettingsRow, getWarmupStatus, isOptedOut, canOutreachLead, scoreSpam } from '../services/compliance.js';
+import {
+  getSettingsRow,
+  getWarmupStatus,
+  isOptedOut,
+  canOutreachLead,
+  scoreSpam,
+  buildOutreachStatusFilter
+} from '../services/compliance.js';
 import { calculateQuote } from '../services/pricing.js';
 import { sendEmail, sendWhatsAppMessage } from '../services/channels.js';
 
@@ -36,6 +43,7 @@ export async function marketingAgent({ params = {} } = {}) {
   const env = loadEnv();
   const settings = await getSettingsRow();
   const dryRun = settings.mode !== 'live';
+  const countedStatuses = buildOutreachStatusFilter(settings.mode);
   const warmup = await getWarmupStatus(settings);
   const remainingToday = Math.max(0, warmup.capToday - warmup.sentToday);
   const maxSends = Math.min(Number(params.maxSends) || 15, Math.max(0, remainingToday));
@@ -47,6 +55,15 @@ export async function marketingAgent({ params = {} } = {}) {
   }
   const steps = Array.isArray(sequence.steps) ? sequence.steps : [];
   const maxStepNum = steps.reduce((m, s) => Math.max(m, Number(s.step) || 0), 0);
+
+  // Heal legacy leads that were enrolled without an email or WhatsApp opt-in so Enrolled count stays accurate
+  await query(
+    `UPDATE leads
+     SET stage = 'enriched', next_action_at = NULL, updated_at = NOW()
+     WHERE stage = 'enrolled'
+       AND (email IS NULL OR email = '')
+       AND (phone IS NULL OR phone = '' OR consent_whatsapp = FALSE)`
+  );
 
   // 1. Auto-enroll high-score discovered/enriched leads (email OR WhatsApp-opted-in phone)
   const { rows: candidates } = await query(
@@ -95,21 +112,29 @@ export async function marketingAgent({ params = {} } = {}) {
     };
   }
 
-  // 2. Dispatch due sequence steps respecting warm-up cap and excluding completed leads
+  // 2. Dispatch due sequence steps respecting warm-up cap and excluding completed leads.
+  // In LIVE mode, countedStatuses is ['sent'], so leads that only had dry-run 'simulated' rows
+  // have last_step = 0 and are immediately eligible for their real Step 1 email!
   const { rows: dueLeads } = await query(
     `SELECT * FROM (
        SELECT l.*,
-              COALESCE((SELECT MAX(step) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status IN ('sent', 'simulated')), 0)::int AS last_step,
-              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status IN ('sent', 'simulated')), 0)::int AS wa_sent_count
+              COALESCE((SELECT MAX(step) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = ANY($3::text[])), 0)::int AS last_step,
+              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status = ANY($3::text[])), 0)::int AS wa_sent_count
        FROM leads l
        WHERE l.stage IN ('enrolled', 'contacted')
-         AND (l.next_action_at IS NULL OR l.next_action_at <= NOW())
      ) sub
-     WHERE (sub.email <> '' AND sub.last_step < $2)
-        OR (sub.email = '' AND sub.phone <> '' AND sub.consent_whatsapp = TRUE AND sub.wa_sent_count = 0)
+     WHERE (
+             sub.next_action_at IS NULL
+             OR sub.next_action_at <= NOW()
+             OR ($4::boolean = FALSE AND sub.last_step = 0 AND sub.wa_sent_count = 0)
+           )
+       AND (
+             (sub.email <> '' AND sub.last_step < $2)
+             OR (sub.email = '' AND sub.phone <> '' AND sub.consent_whatsapp = TRUE AND sub.wa_sent_count = 0)
+           )
      ORDER BY sub.score DESC
      LIMIT $1`,
-    [maxSends, maxStepNum]
+    [maxSends, maxStepNum, countedStatuses, dryRun]
   );
 
   let sent = 0;

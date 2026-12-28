@@ -943,8 +943,38 @@ router.put('/settings', requireAuth('admin'), async (req, res, next) => {
         merged.calendar_url
       ]
     );
+    const switchingToLive = cur.mode !== 'live' && nextMode === 'live';
+    if (switchingToLive) {
+      // Any lead that only received dry-run 'simulated' emails becomes immediately due for real Step 1 outreach
+      await query(
+        `UPDATE leads l
+         SET stage = 'enrolled', next_action_at = NOW(), updated_at = NOW()
+         WHERE l.stage IN ('enrolled', 'contacted')
+           AND l.email <> ''
+           AND NOT EXISTS (
+             SELECT 1 FROM outreach_messages om
+             WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'sent'
+           )`
+      );
+      // Clean up legacy email-less enrolled rows
+      await query(
+        `UPDATE leads
+         SET stage = 'enriched', next_action_at = NULL, updated_at = NOW()
+         WHERE stage = 'enrolled'
+           AND (email IS NULL OR email = '')
+           AND (phone IS NULL OR phone = '' OR consent_whatsapp = FALSE)`
+      );
+    }
+
     await writeAudit({ actor: req.user.email, action: 'settings.update', entity: 'settings', detail: { mode: nextMode }, ip: getClientIp(req) });
     res.json({ settings: formatSettings(rows[0]), integrations: getIntegrationStatus(loadEnv()) });
+
+    if (switchingToLive) {
+      // Kick off immediate live outreach + discovery in the background without blocking the HTTP response
+      setImmediate(() => {
+        runAgent('marketing', { trigger: 'live_activated', actor: req.user.email, ip: getClientIp(req) }).catch(() => {});
+      });
+    }
   } catch (err) {
     next(err);
   }

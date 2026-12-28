@@ -387,6 +387,36 @@ export async function checkEmailMx(emailOrDomain) {
   }
 }
 
+function extractFirstPublicEmail(rawHtml) {
+  const mailto = rawHtml.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
+  if (mailto && !/example\.com|wixpress|sentry/i.test(mailto[1])) {
+    return mailto[1].toLowerCase();
+  }
+  const emailMatch = rawHtml.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  const found = emailMatch.find((e) => !/\.(png|jpg|jpeg|svg|webp|gif|css|js|woff2?)$/i.test(e) && !/example\.com|wixpress|sentry/i.test(e));
+  return found ? found.toLowerCase() : '';
+}
+
+function extractContactPageUrl(rawHtml, baseUrl) {
+  const base = new URL(baseUrl);
+  const linkRe = /href=["']([^"'#]+)["']/gi;
+  let match;
+  while ((match = linkRe.exec(rawHtml)) !== null) {
+    const href = match[1].trim();
+    if (!href || /^(mailto:|tel:|javascript:)/i.test(href)) continue;
+    try {
+      const resolved = new URL(href, base);
+      if (resolved.hostname !== base.hostname) continue;
+      if (/\/(contact|contact-us|contactus|get-in-touch|reach-us|about|about-us)\/?$/i.test(resolved.pathname)) {
+        return resolved.toString();
+      }
+    } catch {
+      // ignore malformed href
+    }
+  }
+  return '';
+}
+
 export async function inspectWebsite(websiteUrl) {
   if (!websiteUrl) {
     return { reachable: false, techStack: [], techGaps: ['no_website'], extractedEmail: '', sizeSignal: 'small', bonus: 20 };
@@ -448,9 +478,35 @@ export async function inspectWebsite(websiteUrl) {
     if (/wp-content|wordpress/i.test(html)) techStack.push('wordpress');
     if (/shopify|webflow|wix\.com|squarespace|next\/static/i.test(html)) techStack.push('modern_web');
 
-    // Public email extraction (ignore image/asset matches)
-    const emailMatch = rawHtml.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-    const extractedEmail = emailMatch.find((e) => !/\.(png|jpg|jpeg|svg|webp|gif|css|js)$/i.test(e) && !/example\.com|wixpress|sentry/i.test(e)) || '';
+    // Public email extraction from homepage; if absent, check same-origin /contact page
+    let extractedEmail = extractFirstPublicEmail(rawHtml);
+    if (!extractedEmail && res?.ok && Date.now() + 2500 < deadline) {
+      const contactUrl = extractContactPageUrl(rawHtml, currentUrl);
+      if (contactUrl) {
+        try {
+          const safeContactUrl = await assertSafePublicUrl(contactUrl);
+          const host = hostOf(safeContactUrl);
+          const hostLimiter = websiteHostLimiters.get(host);
+          const contactOut = await websiteGlobalLimiter.schedule(() => fetchWithRetry(safeContactUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: { 'User-Agent': WEBSITE_USER_AGENT }
+          }, {
+            retries: 0,
+            timeoutMs: Math.min(5000, WEBSITE_TIMEOUT_MS),
+            limiter: hostLimiter,
+            deadline,
+            maxBodyChars: 100000,
+            label: host
+          }));
+          if (contactOut.res.ok) {
+            extractedEmail = extractFirstPublicEmail(contactOut.body);
+          }
+        } catch {
+          // best-effort contact subpage lookup
+        }
+      }
+    }
 
     // Estimated size signal from listing/office keywords
     const listingHits = (html.match(/listing|property|villa|apartment|penthouse|commercial|broker|agent/g) || []).length;
@@ -460,7 +516,7 @@ export async function inspectWebsite(websiteUrl) {
       reachable: res.ok,
       techStack,
       techGaps,
-      extractedEmail: extractedEmail.toLowerCase(),
+      extractedEmail,
       sizeSignal,
       bonus: Math.min(35, techGaps.length * 9)
     };
@@ -783,14 +839,97 @@ async function runWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
+export const GLOBAL_DISCOVERY_ROTATION = [
+  { country: 'IN', city: 'Mumbai' },
+  { country: 'IN', city: 'Bengaluru' },
+  { country: 'AE', city: 'Dubai' },
+  { country: 'GB', city: 'London' },
+  { country: 'US', city: 'Austin' },
+  { country: 'IN', city: 'Delhi' },
+  { country: 'IN', city: 'Pune' },
+  { country: 'IN', city: 'Hyderabad' },
+  { country: 'IN', city: 'Gurugram' },
+  { country: 'US', city: 'Miami' },
+  { country: 'US', city: 'Dallas' },
+  { country: 'GB', city: 'Manchester' },
+  { country: 'AE', city: 'Abu Dhabi' },
+  { country: 'AU', city: 'Sydney' },
+  { country: 'AU', city: 'Melbourne' },
+  { country: 'SG', city: 'Singapore' },
+  { country: 'IE', city: 'Dublin' },
+  { country: 'NL', city: 'Amsterdam' },
+  { country: 'ES', city: 'Madrid' },
+  { country: 'DE', city: 'Berlin' },
+  { country: 'FR', city: 'Paris' },
+  { country: 'ZA', city: 'Cape Town' },
+  { country: 'MY', city: 'Kuala Lumpur' },
+  { country: 'NZ', city: 'Auckland' }
+];
+
+export function pickNextDiscoveryTarget(recentKeys = [], excludedCountries = []) {
+  const excludedSet = new Set((excludedCountries || []).map((c) => String(c || '').toUpperCase()));
+  const eligible = GLOBAL_DISCOVERY_ROTATION.filter((t) => !excludedSet.has(t.country));
+  const pool = eligible.length > 0 ? eligible : GLOBAL_DISCOVERY_ROTATION;
+  const recentSet = new Set((recentKeys || []).map((k) => String(k || '').toLowerCase()));
+
+  const unscanned = pool.find((t) => !recentSet.has(`${t.country.toLowerCase()}:${t.city.toLowerCase()}`));
+  if (unscanned) return unscanned;
+
+  // All cities in pool have been scanned at least once: pick the least-recently scanned one
+  for (let i = pool.length - 1; i >= 0; i -= 1) {
+    const candidate = pool[i];
+    const key = `${candidate.country.toLowerCase()}:${candidate.city.toLowerCase()}`;
+    if (key !== String(recentKeys[0] || '').toLowerCase()) {
+      return candidate;
+    }
+  }
+  return pool[0];
+}
+
 // ---------------------------------------------------------------------------
 // Agent entry point
 // ---------------------------------------------------------------------------
 
-export async function leadHunterAgent({ params = {} }) {
-  const country = String(params.country || 'IN').toUpperCase().slice(0, 2);
-  const city = sanitizeText(params.city || (country === 'IN' ? 'Mumbai' : country === 'AE' ? 'Dubai' : country === 'GB' ? 'London' : 'Austin'), 80);
-  const limit = Math.min(50, Math.max(1, Number(params.limit) || 15));
+export async function leadHunterAgent({ params = {} } = {}) {
+  let country = params.country ? String(params.country).toUpperCase().slice(0, 2) : '';
+  let city = params.city ? sanitizeText(params.city, 80) : '';
+
+  // When invoked autonomously (no explicit city), rotate across global real-estate markets
+  if (!city) {
+    try {
+      const [{ rows: runRows }, { rows: setRows }] = await Promise.all([
+        query(
+          `SELECT output->>'country' AS country, output->>'city' AS city
+           FROM agent_runs
+           WHERE agent_key = 'lead_hunter' AND status = 'success'
+           ORDER BY started_at DESC
+           LIMIT 30`
+        ),
+        query(`SELECT blocked_countries, consent_required_countries FROM settings WHERE id = 1`)
+      ]);
+      const recentKeys = runRows
+        .filter((r) => r.country && r.city)
+        .map((r) => `${String(r.country).toUpperCase()}:${String(r.city).toLowerCase()}`);
+      const s = setRows[0] || {};
+      const excluded = [...(s.blocked_countries || []), ...(s.consent_required_countries || [])];
+      if (country) {
+        const countryPool = GLOBAL_DISCOVERY_ROTATION.filter((t) => t.country === country);
+        const recentSet = new Set(recentKeys.map((k) => k.toLowerCase()));
+        const nextInCountry = countryPool.find((t) => !recentSet.has(`${t.country.toLowerCase()}:${t.city.toLowerCase()}`)) || countryPool[0];
+        city = nextInCountry ? nextInCountry.city : (country === 'IN' ? 'Mumbai' : country === 'AE' ? 'Dubai' : country === 'GB' ? 'London' : 'Austin');
+      } else {
+        const next = pickNextDiscoveryTarget(recentKeys, excluded);
+        country = next.country;
+        city = next.city;
+      }
+    } catch {
+      country = country || 'IN';
+      city = city || 'Mumbai';
+    }
+  }
+  if (!country) country = 'IN';
+
+  const limit = Math.min(50, Math.max(1, Number(params.limit) || 25));
   const minScore = Math.min(100, Math.max(0, Number(params.minScore) || 0));
   const requireEmail = Boolean(params.requireEmail);
   const techFilter = params.techFilter || 'any'; // 'any' | 'no_crm' | 'no_chat'

@@ -93,6 +93,10 @@ export function formatSettings(row) {
   };
 }
 
+export function buildOutreachStatusFilter(mode = 'dry_run') {
+  return mode === 'live' ? ['sent'] : ['sent', 'simulated'];
+}
+
 export async function getWarmupStatus(settingsRow = null) {
   const s = settingsRow || await getSettingsRow();
   const startDate = s.live_since ? new Date(s.live_since) : new Date();
@@ -103,12 +107,14 @@ export async function getWarmupStatus(settingsRow = null) {
     Number(s.warmup_max_cap),
     Number(s.warmup_start) + rampDays * Number(s.warmup_increment)
   );
+  const countedStatuses = buildOutreachStatusFilter(s.mode);
   const { rows } = await query(
     `SELECT COUNT(*)::int AS cnt
      FROM outreach_messages
      WHERE channel = 'email'
-       AND status IN ('sent', 'simulated')
-       AND created_at >= CURRENT_DATE`
+       AND status = ANY($1::text[])
+       AND created_at >= CURRENT_DATE`,
+    [countedStatuses]
   );
   return {
     day,
