@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   pickNextDiscoveryTarget,
   inspectWebsite,
+  computeLeadScore,
   resetLeadHunterState
 } from '../server/agents/leadHunter.js';
 import { buildOutreachStatusFilter } from '../server/services/compliance.js';
+import { isValidEmailAddress } from '../server/services/channels.js';
 import { createAutonomousScheduler } from '../server/services/scheduler.js';
 
 const realFetch = globalThis.fetch;
@@ -51,6 +53,26 @@ test('buildOutreachStatusFilter excludes dry-run simulated rows in LIVE mode so 
   assert.deepEqual(buildOutreachStatusFilter('dry_run'), ['sent', 'simulated']);
 });
 
+test('computeLeadScore gives leads with an email at least 55 when website or gap is present', () => {
+  const score = computeLeadScore({
+    email: 'owner@agency.in',
+    phone: '',
+    website: '',
+    mxValid: null,
+    techGaps: ['no_website'],
+    sizeSignal: null
+  });
+  assert.ok(score >= 55, `Expected email lead score >= 55 so it auto-enrolls, got ${score}`);
+});
+
+test('isValidEmailAddress validates clean addresses and rejects malformed scraped text', () => {
+  assert.equal(isValidEmailAddress('sales@skyline.in'), true);
+  assert.equal(isValidEmailAddress('  INFO@Broker.co.uk  '), true);
+  assert.equal(isValidEmailAddress('not-an-email'), false);
+  assert.equal(isValidEmailAddress('a@b,c@d.com'), false);
+  assert.equal(isValidEmailAddress(''), false);
+});
+
 test('createAutonomousScheduler executes due pipeline & discovery runs without overlapping concurrent ticks', async () => {
   const executed = [];
   let releaseFirst;
@@ -81,5 +103,24 @@ test('createAutonomousScheduler executes due pipeline & discovery runs without o
     executed.map((e) => e.agentKey),
     ['lead_hunter', 'pricing', 'marketing', 'negotiation', 'closing', 'compliance']
   );
+  scheduler.stop();
+});
+
+test('createAutonomousScheduler still runs marketing immediately after lead_hunter discovers leads even if tick min-gap is active', async () => {
+  const executed = [];
+  const scheduler = createAutonomousScheduler({
+    tickIntervalMs: 60000,
+    discoverIntervalMs: 120000,
+    bootDelayMs: 5,
+    shouldRunDiscover: async () => true,
+    shouldRunTick: async () => false,
+    runAgentFn: async (agentKey) => {
+      executed.push(agentKey);
+      return { status: 'success', output: { inserted: 5 } };
+    }
+  });
+
+  await scheduler.tickNow({ respectMinGap: true });
+  assert.deepEqual(executed, ['lead_hunter', 'marketing']);
   scheduler.stop();
 });

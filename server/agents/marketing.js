@@ -10,7 +10,9 @@ import {
   buildOutreachStatusFilter
 } from '../services/compliance.js';
 import { calculateQuote } from '../services/pricing.js';
-import { sendEmail, sendWhatsAppMessage } from '../services/channels.js';
+import { sendEmail, sendWhatsAppMessage, isValidEmailAddress } from '../services/channels.js';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function renderTemplate(tpl, vars) {
   return String(tpl || '').replace(/\{\{(\w+)\}\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : ''));
@@ -46,7 +48,7 @@ export async function marketingAgent({ params = {} } = {}) {
   const countedStatuses = buildOutreachStatusFilter(settings.mode);
   const warmup = await getWarmupStatus(settings);
   const remainingToday = Math.max(0, warmup.capToday - warmup.sentToday);
-  const maxSends = Math.min(Number(params.maxSends) || 15, Math.max(0, remainingToday));
+  const maxSends = Math.min(Number(params.maxSends) || remainingToday || 15, Math.max(0, remainingToday));
 
   const { rows: seqRows } = await query(`SELECT * FROM sequences WHERE active = TRUE AND channel = 'email' ORDER BY created_at ASC LIMIT 1`);
   const sequence = seqRows[0];
@@ -61,26 +63,34 @@ export async function marketingAgent({ params = {} } = {}) {
     `UPDATE leads
      SET stage = 'enriched', next_action_at = NULL, updated_at = NOW()
      WHERE stage = 'enrolled'
-       AND (email IS NULL OR email = '')
-       AND (phone IS NULL OR phone = '' OR consent_whatsapp = FALSE)`
+       AND (email IS NULL OR TRIM(email) = '')
+       AND (phone IS NULL OR TRIM(phone) = '' OR consent_whatsapp = FALSE)`
   );
 
-  // 1. Auto-enroll high-score discovered/enriched leads (email OR WhatsApp-opted-in phone)
+  // 1. Auto-enroll contactable discovered/enriched leads.
+  // Leads that already have a real email are never trapped below the default 55 score threshold
+  // (if an operator explicitly raises min_lead_score > 55, their custom threshold is honored).
+  const minScoreForEmail = Number(settings.min_lead_score) <= 55 ? Math.min(Number(settings.min_lead_score), 35) : Number(settings.min_lead_score);
   const { rows: candidates } = await query(
     `SELECT * FROM leads
      WHERE stage IN ('discovered', 'enriched')
-       AND score >= $1
-       AND (email <> '' OR (phone <> '' AND consent_whatsapp = TRUE))
+       AND (
+             (TRIM(COALESCE(email, '')) <> '' AND score >= $2)
+             OR (TRIM(COALESCE(phone, '')) <> '' AND consent_whatsapp = TRUE AND score >= $1)
+           )
      ORDER BY score DESC
-     LIMIT 25`,
-    [settings.min_lead_score]
+     LIMIT 100`,
+    [Number(settings.min_lead_score), minScoreForEmail]
   );
 
   let enrolled = 0;
   let linkedinTasksCreated = 0;
   for (const lead of candidates) {
+    if (lead.email && !isValidEmailAddress(lead.email) && !(lead.phone && lead.consent_whatsapp)) {
+      continue;
+    }
     if (await isOptedOut({ email: lead.email, phone: lead.phone })) {
-      await query(`UPDATE leads SET stage = 'opted_out', updated_at = NOW() WHERE id = $1`, [lead.id]);
+      await query(`UPDATE leads SET stage = 'opted_out', next_action_at = NULL, updated_at = NOW() WHERE id = $1`, [lead.id]);
       continue;
     }
     await query(
@@ -108,33 +118,37 @@ export async function marketingAgent({ params = {} } = {}) {
   if (maxSends <= 0) {
     return {
       summary: `Enrolled ${enrolled} leads; daily warm-up cap (${warmup.sentToday}/${warmup.capToday}) reached for today.`,
-      output: { mode: settings.mode, warmup, enrolled, sent: 0, simulated: 0, blocked: 0, whatsappSent: 0, linkedinTasksCreated }
+      output: { mode: settings.mode, warmup, enrolled, sent: 0, simulated: 0, blocked: 0, failed: 0, whatsappSent: 0, linkedinTasksCreated }
     };
   }
 
   // 2. Dispatch due sequence steps respecting warm-up cap and excluding completed leads.
-  // In LIVE mode, countedStatuses is ['sent'], so leads that only had dry-run 'simulated' rows
-  // have last_step = 0 and are immediately eligible for their real Step 1 email!
+  // Fetch a generous candidate pool (at least 50) so blocked/opted-out/failed leads NEVER starve valid leads.
+  // In LIVE mode, leads that ONLY have dry-run 'simulated' rows (and no real sent/failed/blocked rows)
+  // are immediately eligible for their real Step 1 email even if dry-run pushed next_action_at into the future.
+  const queryLimit = Math.max(50, maxSends * 3);
   const { rows: dueLeads } = await query(
     `SELECT * FROM (
        SELECT l.*,
               COALESCE((SELECT MAX(step) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = ANY($3::text[])), 0)::int AS last_step,
-              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status = ANY($3::text[])), 0)::int AS wa_sent_count
+              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status = ANY($3::text[])), 0)::int AS wa_sent_count,
+              EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'simulated') AS has_simulated,
+              EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status IN ('sent', 'failed', 'blocked')) AS has_live_attempt
        FROM leads l
        WHERE l.stage IN ('enrolled', 'contacted')
      ) sub
      WHERE (
              sub.next_action_at IS NULL
              OR sub.next_action_at <= NOW()
-             OR ($4::boolean = FALSE AND sub.last_step = 0 AND sub.wa_sent_count = 0)
+             OR ($4::boolean = FALSE AND sub.has_simulated = TRUE AND sub.has_live_attempt = FALSE)
            )
        AND (
-             (sub.email <> '' AND sub.last_step < $2)
-             OR (sub.email = '' AND sub.phone <> '' AND sub.consent_whatsapp = TRUE AND sub.wa_sent_count = 0)
+             (TRIM(COALESCE(sub.email, '')) <> '' AND sub.last_step < $2)
+             OR (TRIM(COALESCE(sub.email, '')) = '' AND TRIM(COALESCE(sub.phone, '')) <> '' AND sub.consent_whatsapp = TRUE AND sub.wa_sent_count = 0)
            )
-     ORDER BY sub.score DESC
+     ORDER BY sub.score DESC, sub.created_at ASC
      LIMIT $1`,
-    [maxSends, maxStepNum, countedStatuses, dryRun]
+    [queryLimit, maxStepNum, countedStatuses, dryRun]
   );
 
   let sent = 0;
@@ -142,6 +156,7 @@ export async function marketingAgent({ params = {} } = {}) {
   let blocked = 0;
   let failed = 0;
   let whatsappSent = 0;
+  let lastError = '';
 
   for (const lead of dueLeads) {
     if (sent + simulated >= remainingToday) break;
@@ -195,13 +210,18 @@ export async function marketingAgent({ params = {} } = {}) {
            VALUES ($1, $2, 'email', $3, $4, $5, 'blocked', $6, $7, $8, $9)`,
           [lead.id, sequence.id, nextStepNum, subject, fullBody, spam.score, lead.language || 'en', picked.variant, !gate.allowed ? gate.reason : `Spam score ${spam.score}`]
         );
-        // Push next_action_at forward so blocked leads do not re-select every hour and starve valid leads
+        // Push next_action_at forward so blocked leads do not re-select every cycle and starve valid leads
         await query(
           `UPDATE leads SET next_action_at = NOW() + INTERVAL '30 days', updated_at = NOW() WHERE id = $1`,
           [lead.id]
         );
         blocked += 1;
         continue;
+      }
+
+      // Polite spacing between consecutive LIVE SMTP sends so Zoho/Gmail/Brevo do not throttle bursts
+      if (!dryRun && (sent + failed) > 0 && env.NODE_ENV !== 'test') {
+        await sleep(1200);
       }
 
       const sendRes = await sendEmail({
@@ -243,9 +263,10 @@ export async function marketingAgent({ params = {} } = {}) {
         if (sendRes.status === 'sent') sent += 1;
         else simulated += 1;
       } else {
-        // Back off failed sends for 6 hours instead of hammering SMTP every hour
+        // Back off failed sends for 2 hours and record exact SMTP error for operator diagnostics
+        lastError = sendRes.error || 'SMTP send failed';
         await query(
-          `UPDATE leads SET next_action_at = NOW() + INTERVAL '6 hours', updated_at = NOW() WHERE id = $1`,
+          `UPDATE leads SET next_action_at = NOW() + INTERVAL '2 hours', updated_at = NOW() WHERE id = $1`,
           [lead.id]
         );
         failed += 1;
@@ -279,14 +300,40 @@ export async function marketingAgent({ params = {} } = {}) {
             );
           }
         } else {
+          lastError = waRes.error || lastError;
           failed += 1;
         }
       }
     }
   }
 
+  // Diagnostic snapshot so operator knows immediately why any leads were not emailed
+  const { rows: diagRows } = await query(`
+    SELECT
+      COUNT(*) FILTER (WHERE TRIM(COALESCE(email, '')) <> '' AND stage NOT IN ('opted_out', 'disqualified'))::int AS with_email,
+      COUNT(*) FILTER (WHERE TRIM(COALESCE(email, '')) = '' AND stage IN ('discovered', 'enriched'))::int AS without_email,
+      COUNT(*) FILTER (WHERE stage = 'contacted' AND next_action_at > NOW())::int AS waiting_followup
+    FROM leads
+  `);
+  const diag = diagRows[0] || { with_email: 0, without_email: 0, waiting_followup: 0 };
+
+  const errNote = lastError ? ` [Last error: ${lastError.slice(0, 120)}]` : '';
   return {
-    summary: `Enrolled ${enrolled} leads; emails ${dryRun ? `${simulated} simulated (dry-run)` : `${sent} sent`}, ${blocked} blocked${failed ? `, ${failed} failed` : ''}, ${linkedinTasksCreated} LinkedIn tasks queued.`,
-    output: { mode: settings.mode, warmup, enrolled, sent, simulated, blocked, failed, whatsappSent, linkedinTasksCreated }
+    summary: `Enrolled ${enrolled} leads; emails ${dryRun ? `${simulated} simulated (dry-run)` : `${sent} sent`} (today ${warmup.sentToday + (dryRun ? simulated : sent)}/${warmup.capToday}), ${blocked} blocked${failed ? `, ${failed} failed` : ''}${errNote}.`,
+    output: {
+      mode: settings.mode,
+      warmup,
+      enrolled,
+      sent,
+      simulated,
+      blocked,
+      failed,
+      lastError: lastError || null,
+      whatsappSent,
+      linkedinTasksCreated,
+      leadsWithEmail: diag.with_email,
+      leadsWithoutEmail: diag.without_email,
+      waitingFollowup: diag.waiting_followup
+    }
   };
 }

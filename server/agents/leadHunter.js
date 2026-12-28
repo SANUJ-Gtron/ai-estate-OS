@@ -530,7 +530,7 @@ export async function inspectWebsite(websiteUrl) {
 
 export function computeLeadScore({ email, phone, website, mxValid, techGaps = [], sizeSignal }) {
   let score = 25;
-  if (email) score += 15;
+  if (email) score += 25;
   if (phone) score += 10;
   if (website) score += 5;
   if (mxValid) score += 10;
@@ -1029,8 +1029,54 @@ export async function leadHunterAgent({ params = {} } = {}) {
     throw new Error(`Lead processing failed for all ${failed} discovered agencies. First error: ${errorSamples[0]}`);
   }
 
+  // Also backfill emails for existing website-bearing leads discovered before /contact page scraping was added
+  let emailsBackfilled = 0;
+  if (enrich) {
+    try {
+      const { rows: missingEmailLeads } = await query(
+        `SELECT id, website, phone, tech_gaps, size_signal
+         FROM leads
+         WHERE stage IN ('discovered', 'enriched')
+           AND TRIM(COALESCE(email, '')) = ''
+           AND TRIM(COALESCE(website, '')) <> ''
+         ORDER BY updated_at ASC
+         LIMIT 8`
+      );
+      await runWithConcurrency(missingEmailLeads, WEBSITE_MAX_CONCURRENT, async (row) => {
+        try {
+          const audit = await inspectWebsite(row.website);
+          if (audit.extractedEmail) {
+            const mxValid = await checkEmailMx(audit.extractedEmail);
+            const score = computeLeadScore({
+              email: audit.extractedEmail,
+              phone: row.phone,
+              website: row.website,
+              mxValid,
+              techGaps: audit.techGaps.length ? audit.techGaps : row.tech_gaps,
+              sizeSignal: audit.sizeSignal || row.size_signal
+            });
+            await query(
+              `UPDATE leads
+               SET email = $2, mx_valid = $3, score = GREATEST(score, $4),
+                   tech_stack = $5, tech_gaps = $6, updated_at = NOW()
+               WHERE id = $1`,
+              [row.id, audit.extractedEmail, mxValid, score, audit.techStack, audit.techGaps]
+            );
+            emailsBackfilled += 1;
+          } else {
+            await query(`UPDATE leads SET updated_at = NOW() WHERE id = $1`, [row.id]);
+          }
+        } catch {
+          // best-effort backfill
+        }
+      });
+    } catch {
+      // ignore backfill query errors
+    }
+  }
+
   return {
-    summary: `Scanned ${discovered.length} agencies in ${city}, ${country} via ${usedSource}: ${inserted} added, ${duplicates} duplicates, ${filteredOut} filtered${failed ? `, ${failed} failed` : ''}.`,
-    output: { country, city, source: usedSource, scanned: discovered.length, inserted, duplicates, filteredOut, enrichedCount, failed, errors: errorSamples }
+    summary: `Scanned ${discovered.length} agencies in ${city}, ${country} via ${usedSource}: ${inserted} added, ${duplicates} duplicates, ${filteredOut} filtered${emailsBackfilled ? `, ${emailsBackfilled} emails backfilled` : ''}${failed ? `, ${failed} failed` : ''}.`,
+    output: { country, city, source: usedSource, scanned: discovered.length, inserted, duplicates, filteredOut, enrichedCount, emailsBackfilled, failed, errors: errorSamples }
   };
 }

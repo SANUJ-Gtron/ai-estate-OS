@@ -59,6 +59,12 @@ export function isAutomatedSender({
   return false;
 }
 
+const EMAIL_ADDR_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]{2,}$/;
+
+export function isValidEmailAddress(email) {
+  return EMAIL_ADDR_RE.test(String(email || '').trim());
+}
+
 function getTransporter() {
   const env = loadEnv();
   if (!env.SMTP_HOST || !env.SMTP_USER || !env.SMTP_PASS) return null;
@@ -77,6 +83,10 @@ function getTransporter() {
 }
 
 export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubscribeUrl, dryRun = true }) {
+  const cleanTo = String(to || '').trim().toLowerCase();
+  if (!isValidEmailAddress(cleanTo)) {
+    return { status: 'failed', error: `Invalid recipient email address: "${to}"` };
+  }
   if (dryRun) {
     return { status: 'simulated', messageId: `sim-${Date.now()}` };
   }
@@ -95,7 +105,7 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
   try {
     const info = await transporter.sendMail({
       from: `"${String(senderLabel).replace(/"/g, '')}" <${senderAddr}>`,
-      to,
+      to: cleanTo,
       subject,
       text,
       headers
@@ -103,8 +113,11 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
     await incrementUsage('emails_sent', 1).catch(() => {});
     return { status: 'sent', messageId: info.messageId || '' };
   } catch (err) {
-    console.warn(`[channels] SMTP send failed to ${to}: ${err.message}`);
-    return { status: 'failed', error: err.message || 'SMTP send failed' };
+    // Reset cached transporter so a dropped socket or stale auth session doesn't poison subsequent emails
+    smtpTransporter = null;
+    const detail = err.response || err.message || 'SMTP send failed';
+    console.warn(`[channels] SMTP send failed to ${cleanTo}: ${detail}`);
+    return { status: 'failed', error: String(detail).slice(0, 300) };
   }
 }
 

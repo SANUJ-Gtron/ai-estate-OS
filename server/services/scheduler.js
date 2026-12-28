@@ -78,6 +78,13 @@ export function createAutonomousScheduler({
             params: {}
           });
         }
+      } else if (discoverDue && results.lead_hunter?.status === 'success') {
+        // Newly discovered or email-backfilled leads should be enrolled and emailed right away
+        results.marketing = await runAgentFn('marketing', {
+          trigger: 'scheduler',
+          actor: 'scheduler:auto',
+          params: {}
+        });
       }
       return { skipped: false, results };
     } catch (err) {
