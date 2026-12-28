@@ -16,7 +16,12 @@ export function getPool() {
     max: env.NODE_ENV === 'production' ? 5 : 10,
     idleTimeoutMillis: 20000,
     connectionTimeoutMillis: 10000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
     ssl: needsSsl ? { rejectUnauthorized: false } : false
+  });
+  pool.on('error', (err) => {
+    console.error('[db] Unexpected idle PostgreSQL client error:', err.message);
   });
   return pool;
 }

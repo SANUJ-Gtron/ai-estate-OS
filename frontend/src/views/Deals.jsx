@@ -18,6 +18,16 @@ export default function Deals({ notify }) {
 
   useEffect(() => { load(); }, [load]);
 
+  async function cancelDeal(id) {
+    try {
+      await apiFetch(`/api/deals/${id}/cancel`, { method: 'POST', body: {} });
+      notify('Deal cancelled.');
+      load();
+    } catch (err) {
+      notify(err.message, 'error');
+    }
+  }
+
   return (
     <div className="stack-3">
       <div className="row-between">
@@ -47,6 +57,7 @@ export default function Deals({ notify }) {
                   <th>Payment</th>
                   <th>Links</th>
                   <th>Created</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>
@@ -94,6 +105,11 @@ export default function Deals({ notify }) {
                       </div>
                     </td>
                     <td className="card-subtitle">{relativeTime(d.createdAt)}</td>
+                    <td>
+                      {(d.status === 'terms_accepted' || d.status === 'contract_sent') && (
+                        <Button size="sm" variant="ghost" onClick={() => cancelDeal(d.id)}>Cancel</Button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

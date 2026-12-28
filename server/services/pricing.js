@@ -221,3 +221,46 @@ export async function recordClosedWonForPricing() {
   await query(`UPDATE pricing_config SET closed_since_escalation = closed_since_escalation + 1, updated_at = NOW() WHERE id = 1`);
   return evaluateAndEscalatePrice({ force: false });
 }
+
+export async function fetchLiveFxRates() {
+  const { loadEnv } = await import('../config/env.js');
+  const env = loadEnv();
+  const url = env.FX_API_URL || 'https://api.frankfurter.app/latest?from=INR';
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!res.ok) {
+    throw new Error(`Live FX provider returned HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const rawRates = data?.rates || {};
+  const rates = { INR: 1 };
+  for (const [currency, unitsPerInr] of Object.entries(rawRates)) {
+    const n = Number(unitsPerInr);
+    if (Number.isFinite(n) && n > 0) {
+      rates[currency.toUpperCase()] = Number((1 / n).toFixed(4));
+    }
+  }
+  return { date: data?.date || new Date().toISOString().slice(0, 10), rates };
+}
+
+export async function syncLiveFxRates() {
+  const { date, rates } = await fetchLiveFxRates();
+  const { rows: countries } = await query(`SELECT code, currency FROM country_pricing`);
+  let updated = 0;
+  for (const row of countries) {
+    const code = String(row.currency || '').toUpperCase();
+    const fx = rates[code];
+    if (fx && fx > 0 && code !== 'INR') {
+      await query(
+        `UPDATE country_pricing SET fx_inr_per_unit = $1, updated_at = NOW() WHERE code = $2`,
+        [fx, row.code]
+      );
+      updated += 1;
+    }
+  }
+  const state = await getPricingState();
+  return { ...state, fxSync: { date, updated } };
+}

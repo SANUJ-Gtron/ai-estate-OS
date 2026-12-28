@@ -3,6 +3,12 @@ import { loadEnv } from '../config/env.js';
 import { sha256 } from '../lib/security.js';
 import { getTodayUsage, incrementUsage } from './budget.js';
 
+function hasAnyWord(text, words) {
+  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_])(?:${escaped})(?![\\p{L}\\p{N}_])`, 'iu');
+  return re.test(text);
+}
+
 export function detectLanguage(text) {
   const s = String(text || '').trim();
   if (!s) return 'en';
@@ -12,14 +18,13 @@ export function detectLanguage(text) {
   if (/[\u3040-\u30FF]/.test(s)) return 'ja';
   if (/[\u0400-\u04FF]/.test(s)) return 'ru';
 
-  const lower = ` ${s.toLowerCase()} `;
-  // Hinglish detection
-  if (/\b(namaste|kya|kitna|paisa|baat|bataiye|rupaye|chahiye|theek|accha|bhai|sir ji|karna hai)\b/i.test(lower)) return 'hi';
-  if (/\b(hola|precio|gracias|inmobiliaria|propiedades|necesito|cuanto|buenos|dias|descuento)\b/i.test(lower)) return 'es';
-  if (/\b(bonjour|merci|prix|immobilier|besoin|combien|agence|remise|salut)\b/i.test(lower)) return 'fr';
-  if (/\b(hallo|danke|preis|immobilien|rabatt|bitte|guten|brauche|makler)\b/i.test(lower)) return 'de';
-  if (/\b(olá|ola|obrigado|preço|preco|imobiliária|imoveis|desconto|preciso)\b/i.test(lower)) return 'pt';
-  if (/\b(ciao|grazie|prezzo|immobiliare|sconto|agenzia)\b/i.test(lower)) return 'it';
+  // Hinglish & European languages (Unicode-safe boundaries for accented letters like olá, preço, cuánto)
+  if (hasAnyWord(s, ['namaste', 'kya', 'kitna', 'paisa', 'baat', 'bataiye', 'rupaye', 'chahiye', 'theek', 'accha', 'bhai', 'sir ji', 'karna hai'])) return 'hi';
+  if (hasAnyWord(s, ['hola', 'precio', 'gracias', 'inmobiliaria', 'propiedades', 'necesito', 'cuánto', 'cuanto', 'cuesta', 'buenos', 'días', 'dias', 'descuento'])) return 'es';
+  if (hasAnyWord(s, ['bonjour', 'merci', 'prix', 'immobilier', 'besoin', 'combien', 'agence', 'remise', 'salut'])) return 'fr';
+  if (hasAnyWord(s, ['hallo', 'danke', 'preis', 'immobilien', 'rabatt', 'bitte', 'guten', 'brauche', 'makler'])) return 'de';
+  if (hasAnyWord(s, ['olá', 'ola', 'obrigado', 'preço', 'preco', 'imobiliária', 'imobiliaria', 'imóveis', 'imoveis', 'desconto', 'preciso'])) return 'pt';
+  if (hasAnyWord(s, ['ciao', 'grazie', 'prezzo', 'immobiliare', 'sconto', 'agenzia'])) return 'it';
   return 'en';
 }
 
@@ -88,7 +93,12 @@ export async function generateWithRouter({ systemPrompt, userPrompt, fallbackTex
 
   if (useCache) {
     try {
-      const { rows } = await query(`SELECT provider, model, response_text FROM llm_cache WHERE cache_key = $1`, [cacheKey]);
+      const { rows } = await query(
+        `SELECT provider, model, response_text
+         FROM llm_cache
+         WHERE cache_key = $1 AND created_at >= NOW() - INTERVAL '7 days'`,
+        [cacheKey]
+      );
       if (rows[0]) {
         await query(`UPDATE llm_cache SET hits = hits + 1 WHERE cache_key = $1`, [cacheKey]);
         await incrementUsage('llm_cache_hits', 1);
@@ -106,45 +116,52 @@ export async function generateWithRouter({ systemPrompt, userPrompt, fallbackTex
 
   const providers = [];
   if (env.GEMINI_API_KEY) {
-    providers.push(() => callGemini(env, systemPrompt, userPrompt));
+    providers.push({ name: 'gemini', fn: () => callGemini(env, systemPrompt, userPrompt) });
   }
   if (env.GROQ_API_KEY) {
-    providers.push(() => callOpenAiCompat({
-      baseUrl: 'https://api.groq.com/openai/v1',
-      apiKey: env.GROQ_API_KEY,
-      model: env.GROQ_MODEL,
-      provider: 'groq',
-      systemPrompt,
-      userPrompt
-    }));
+    providers.push({
+      name: 'groq',
+      fn: () => callOpenAiCompat({
+        baseUrl: 'https://api.groq.com/openai/v1',
+        apiKey: env.GROQ_API_KEY,
+        model: env.GROQ_MODEL,
+        provider: 'groq',
+        systemPrompt,
+        userPrompt
+      })
+    });
   }
   if (env.OPENROUTER_API_KEY) {
-    providers.push(() => callOpenAiCompat({
-      baseUrl: 'https://openrouter.ai/api/v1',
-      apiKey: env.OPENROUTER_API_KEY,
-      model: env.OPENROUTER_MODEL,
-      provider: 'openrouter',
-      systemPrompt,
-      userPrompt,
-      extraHeaders: { 'HTTP-Referer': env.APP_BASE_URL, 'X-Title': 'Real Estate Acquisition OS' }
-    }));
+    providers.push({
+      name: 'openrouter',
+      fn: () => callOpenAiCompat({
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: env.OPENROUTER_API_KEY,
+        model: env.OPENROUTER_MODEL,
+        provider: 'openrouter',
+        systemPrompt,
+        userPrompt,
+        extraHeaders: { 'HTTP-Referer': env.APP_BASE_URL, 'X-Title': 'Real Estate Acquisition OS' }
+      })
+    });
   }
 
-  for (const invoke of providers) {
+  for (const provider of providers) {
     try {
-      const out = await invoke();
-      await incrementUsage('llm_calls', 1);
+      const out = await provider.fn();
+      await incrementUsage('llm_calls', 1).catch(() => {});
       if (useCache) {
         await query(
-          `INSERT INTO llm_cache (cache_key, provider, model, response_text)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (cache_key) DO NOTHING`,
+          `INSERT INTO llm_cache (cache_key, provider, model, response_text, created_at)
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (cache_key)
+           DO UPDATE SET provider = EXCLUDED.provider, model = EXCLUDED.model, response_text = EXCLUDED.response_text, created_at = NOW()`,
           [cacheKey, out.provider, out.model, out.text]
         ).catch(() => {});
       }
       return { ...out, cached: false };
-    } catch {
-      // Try next free-tier provider
+    } catch (err) {
+      console.warn(`[llm] Provider ${provider.name} failed: ${err.message}`);
     }
   }
 

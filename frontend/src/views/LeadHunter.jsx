@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, memo } from 'react';
-import { Search, Plus, Download, Radar } from 'lucide-react';
+import { Search, Plus, Download, Upload, Radar } from 'lucide-react';
 import { apiFetch } from '../api.js';
 import { COUNTRY_LIST, exportLeadsCsv, relativeTime } from '../lib/format.js';
 import { Card, Badge, Button, Field, Toggle, Modal, EmptyState } from '../components/ui.jsx';
@@ -35,6 +35,7 @@ export default function LeadHunter({ notify }) {
   const [minScore, setMinScore] = useState(40);
   const [requireEmail, setRequireEmail] = useState(false);
   const [techFilter, setTechFilter] = useState('any');
+  const [source, setSource] = useState('auto');
   const [enrich, setEnrich] = useState(true);
   const [running, setRunning] = useState(false);
   const [lastRun, setLastRun] = useState(null);
@@ -44,6 +45,9 @@ export default function LeadHunter({ notify }) {
   const [q, setQ] = useState('');
   const [filterCountry, setFilterCountry] = useState('');
   const [addOpen, setAddOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [csvText, setCsvText] = useState('company,name,email,phone,website,country,city\n');
+  const [importing, setImporting] = useState(false);
   const [form, setForm] = useState({ company: '', name: '', email: '', phone: '', website: '', country: 'IN', city: '' });
 
   const loadLeads = useCallback(async () => {
@@ -67,7 +71,7 @@ export default function LeadHunter({ notify }) {
     try {
       const res = await apiFetch('/api/agents/lead_hunter/run', {
         method: 'POST',
-        body: { params: { country, city, limit: Number(limit), minScore: Number(minScore), requireEmail, techFilter, enrich } }
+        body: { params: { country, city, limit: Number(limit), minScore: Number(minScore), requireEmail, techFilter, enrich, source } }
       });
       setLastRun(res.run);
       notify(res.run.summary || 'Discovery complete', res.run.status === 'error' ? 'error' : 'ok');
@@ -92,14 +96,36 @@ export default function LeadHunter({ notify }) {
     }
   }
 
+  async function importCsv(e) {
+    e.preventDefault();
+    setImporting(true);
+    try {
+      const res = await apiFetch('/api/leads/import', {
+        method: 'POST',
+        body: { csv: csvText, country, city }
+      });
+      notify(`Imported ${res.inserted} leads (${res.duplicates} duplicates skipped).`);
+      setImportOpen(false);
+      setCsvText('company,name,email,phone,website,country,city\n');
+      loadLeads();
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setImporting(false);
+    }
+  }
+
   return (
     <div className="stack-3">
       <div className="row-between">
         <div>
           <h2>Lead Hunter Agent</h2>
-          <p className="card-subtitle">Free OpenStreetMap Overpass discovery + SSRF-safe website tech-stack audit & MX check.</p>
+          <p className="card-subtitle">Google Places API + OpenStreetMap Overpass discovery, CSV import, SSRF-safe website audit & MX check.</p>
         </div>
         <div className="row">
+          <Button size="sm" onClick={() => setImportOpen(true)}>
+            <Upload size={14} strokeWidth={1.75} /> Import CSV
+          </Button>
           <Button size="sm" onClick={() => exportLeadsCsv(leads)} disabled={leads.length === 0}>
             <Download size={14} strokeWidth={1.75} /> Export CSV
           </Button>
@@ -129,19 +155,26 @@ export default function LeadHunter({ notify }) {
             <Field label="City">
               <input className="input" value={city} onChange={(e) => setCity(e.target.value)} required />
             </Field>
+            <Field label="Discovery Source">
+              <select className="select" value={source} onChange={(e) => setSource(e.target.value)}>
+                <option value="auto">Auto (Google Places → OSM)</option>
+                <option value="osm">OpenStreetMap Overpass</option>
+                <option value="google_places">Google Places API</option>
+              </select>
+            </Field>
             <Field label="Max Agencies (1–50)">
               <input className="input" type="number" min={1} max={50} value={limit} onChange={(e) => setLimit(e.target.value)} />
             </Field>
-            <Field label="Tech Gap Filter">
-              <select className="select" value={techFilter} onChange={(e) => setTechFilter(e.target.value)}>
-                <option value="any">All agencies</option>
-                <option value="no_crm">Missing CRM only</option>
-                <option value="no_chat">Missing live chat only</option>
-              </select>
-            </Field>
           </div>
           <div className="row-between">
-            <div className="row" style={{ gap: 24 }}>
+            <div className="row" style={{ gap: 20, flexWrap: 'wrap' }}>
+              <Field label="Tech Gap Filter">
+                <select className="select" value={techFilter} onChange={(e) => setTechFilter(e.target.value)}>
+                  <option value="any">All agencies</option>
+                  <option value="no_crm">Missing CRM only</option>
+                  <option value="no_chat">Missing live chat only</option>
+                </select>
+              </Field>
               <label className="row" style={{ gap: 8, fontSize: 'var(--t-xs)' }}>
                 <span>Min Score: <strong className="num">{minScore}</strong></span>
                 <input type="range" min={0} max={90} value={minScore} onChange={(e) => setMinScore(Number(e.target.value))} />
@@ -189,7 +222,7 @@ export default function LeadHunter({ notify }) {
         }
       >
         {leads.length === 0 ? (
-          <EmptyState icon={Radar} title="No prospects matched" description="Run Lead Hunter above to discover real estate agencies from OpenStreetMap, or add one manually." />
+          <EmptyState icon={Radar} title="No prospects matched" description="Run Lead Hunter above, import a CSV list, or add a prospect manually." />
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -211,6 +244,24 @@ export default function LeadHunter({ notify }) {
           </div>
         )}
       </Card>
+
+      <Modal open={importOpen} onClose={() => setImportOpen(false)} title="Import Real Estate Leads (CSV)">
+        <form className="stack-2" onSubmit={importCsv}>
+          <p className="card-subtitle">Paste CSV rows (max 500 per batch) with header columns: <code>company,name,email,phone,website,country,city</code></p>
+          <textarea
+            className="textarea mono"
+            rows={8}
+            required
+            value={csvText}
+            onChange={(e) => setCsvText(e.target.value)}
+            placeholder={'company,name,email,phone,website,country,city\nSkyline Estates,Aarav,aarav@skyline.in,+919876543210,https://skyline.in,IN,Mumbai'}
+          />
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <Button type="button" onClick={() => setImportOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" disabled={importing}>{importing ? 'Importing...' : 'Import Leads'}</Button>
+          </div>
+        </form>
+      </Modal>
 
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add Prospect Manually">
         <form className="stack-2" onSubmit={createLead}>

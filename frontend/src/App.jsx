@@ -4,7 +4,7 @@ import {
   FileCheck2, ShieldAlert, Bot, Wallet, ClipboardCheck, Settings as SettingsIcon,
   Sun, Moon, LogOut, Menu, Building2
 } from 'lucide-react';
-import { apiFetch } from './api.js';
+import { apiFetch, setUnauthorizedHandler } from './api.js';
 import { Button, Badge, Field, ToastStack } from './components/ui.jsx';
 
 const CommandCenter = lazy(() => import('./views/CommandCenter.jsx'));
@@ -139,6 +139,13 @@ export default function App() {
     } catch (err) {
       setAuthState({ loading: false, setupRequired: false, user: null, error: err.message });
     }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthState((s) => (s.user ? { ...s, user: null } : s));
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   useEffect(() => { checkAuth(); }, [checkAuth]);

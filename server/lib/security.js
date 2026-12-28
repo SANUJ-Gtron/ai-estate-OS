@@ -78,47 +78,103 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-export function isPrivateOrBlockedIp(ip) {
-  if (!ip) return true;
-  if (ip === '127.0.0.1' || ip === '::1' || ip === '0.0.0.0' || ip === '::') return true;
-  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
-  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
-  if (/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(ip)) return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:') || ip.startsWith('::ffff:127.')) return true;
+function isPrivateIpv4(ip) {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true; // IETF protocol / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark 198.18.0.0/15
+  if (a >= 224) return true; // multicast & reserved 224.0.0.0/4+
   return false;
+}
+
+function normalizeIpString(rawIp) {
+  let ip = String(rawIp || '').trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  return ip;
+}
+
+export function isPrivateOrBlockedIp(rawIp) {
+  const ip = normalizeIpString(rawIp);
+  if (!ip) return true;
+
+  if (net.isIPv4(ip)) {
+    return isPrivateIpv4(ip);
+  }
+
+  if (net.isIPv6(ip)) {
+    if (ip === '::1' || ip === '::' || /^0(:0)*(:0|:1)?$/.test(ip)) return true;
+    // Dotted IPv4-mapped IPv6 e.g. ::ffff:169.254.169.254 or ::ffff:127.0.0.1
+    const dottedMapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (dottedMapped) return isPrivateIpv4(dottedMapped[1]);
+    // Hex IPv4-mapped IPv6 e.g. ::ffff:a9fe:a9fe or 0:0:0:0:0:ffff:7f00:1
+    const hexMapped = ip.match(/^(?:::|(?:0+:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (hexMapped) {
+      const hi = parseInt(hexMapped[1], 16);
+      const lo = parseInt(hexMapped[2], 16);
+      return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
+    // IPv4-compatible IPv6 (::127.0.0.1)
+    const compatMapped = ip.match(/^::(\d+\.\d+\.\d+\.\d+)$/);
+    if (compatMapped) return isPrivateIpv4(compatMapped[1]);
+
+    // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), 6to4 (2002::/16), Teredo (2001:0000::/32)
+    if (/^(fc|fd|fe[89ab]|ff)/i.test(ip)) return true;
+    if (/^64:ff9b:/i.test(ip)) return true; // NAT64 well-known prefix
+    return false;
+  }
+
+  return true;
 }
 
 export async function assertSafePublicUrl(rawUrl) {
   let parsed;
   try {
-    parsed = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+    parsed = new URL(String(rawUrl || '').startsWith('http') ? String(rawUrl) : `https://${rawUrl}`);
   } catch {
     throw new Error('Invalid URL');
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('Only http/https URLs are permitted');
   }
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = normalizeIpString(parsed.hostname);
   if (
+    !hostname ||
     hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
     hostname.endsWith('.local') ||
     hostname.endsWith('.internal') ||
-    hostname === 'metadata.google.internal'
+    hostname === 'metadata.google.internal' ||
+    hostname === 'metadata'
   ) {
     throw new Error('SSRF protection: blocked internal hostname');
   }
-  if (net.isIP(hostname) && isPrivateOrBlockedIp(hostname)) {
-    throw new Error('SSRF protection: blocked private IP');
-  }
-  try {
-    const records = await dns.lookup(hostname, { all: true });
-    for (const r of records) {
-      if (isPrivateOrBlockedIp(r.address)) {
-        throw new Error('SSRF protection: hostname resolved to private IP');
-      }
+  if (net.isIP(hostname)) {
+    if (isPrivateOrBlockedIp(hostname)) {
+      throw new Error('SSRF protection: blocked private IP');
     }
+    return parsed.toString();
+  }
+  let records;
+  try {
+    records = await dns.lookup(hostname, { all: true });
   } catch (err) {
-    if (err.message.includes('SSRF')) throw err;
+    throw new Error(`SSRF protection: DNS resolution failed for ${hostname} (${err.code || err.message})`);
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`SSRF protection: no DNS records for ${hostname}`);
+  }
+  for (const r of records) {
+    if (isPrivateOrBlockedIp(r.address)) {
+      throw new Error('SSRF protection: hostname resolved to private IP');
+    }
   }
   return parsed.toString();
 }

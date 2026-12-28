@@ -4,8 +4,13 @@ import { query } from '../db/pool.js';
 import { loadEnv } from '../config/env.js';
 import { escapeHtml, sanitizeText, randomToken, verifyUnsubscribeToken } from '../lib/security.js';
 import { getClientIp, requireCronSecret, writeAudit } from '../middleware/auth.js';
-import { addOptOut } from '../services/compliance.js';
-import { verifyRazorpaySignature, verifyStripeSignature, verifyWhatsAppSignature } from '../services/channels.js';
+import { addOptOut, getSettingsRow } from '../services/compliance.js';
+import {
+  verifyRazorpaySignature,
+  verifyStripeSignature,
+  verifyWhatsAppSignature,
+  fromMinorUnits
+} from '../services/channels.js';
 import { recordContractAcceptance, recordVerifiedPayment } from '../agents/closing.js';
 import { processInboundMessage } from '../agents/negotiation.js';
 import { runAgent } from '../agents/runner.js';
@@ -25,33 +30,122 @@ router.post('/api/public/chat', publicLimiter, async (req, res, next) => {
     const message = sanitizeText(req.body?.message, 2000);
     if (!message) return res.status(400).json({ error: 'message is required' });
     const sessionId = sanitizeText(req.body?.sessionId || `web_${randomToken(10)}`, 80);
+    const senderEmail = sanitizeText(req.body?.email || '', 180).toLowerCase();
+    const senderName = sanitizeText(req.body?.name || '', 120);
+    const senderCompany = sanitizeText(req.body?.company || '', 160);
+    const country = sanitizeText(req.body?.country || 'IN', 2).toUpperCase() || 'IN';
+
     const out = await processInboundMessage({
       publicSessionId: sessionId,
       channel: 'web_chat',
       body: message,
-      senderEmail: sanitizeText(req.body?.email || '', 180),
-      senderName: sanitizeText(req.body?.name || '', 120)
+      senderEmail,
+      senderName,
+      senderCompany,
+      country
     });
-    res.json({ sessionId, reply: out.reply, language: out.language, intent: out.intent });
+    res.json({
+      sessionId,
+      reply: out.reply,
+      language: out.language,
+      intent: out.intent,
+      dealId: out.dealId || null,
+      contractUrl: out.contractUrl || null,
+      paymentLinkUrl: out.paymentLinkUrl || null
+    });
   } catch (err) {
     next(err);
   }
 });
 
-// --- One-Click Unsubscribe Page ---
-router.get('/unsubscribe', publicLimiter, async (req, res) => {
-  const env = loadEnv();
-  const token = String(req.query.t || '');
-  const email = verifyUnsubscribeToken(token, env.UNSUBSCRIBE_SECRET);
-  if (!email) {
-    return res.status(400).send('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Invalid or expired unsubscribe link.</h2></body></html>');
+// --- One-Click Unsubscribe Page (GET for humans + POST for RFC 8058 mail clients) ---
+async function handleUnsubscribe(req, res, next) {
+  try {
+    const env = loadEnv();
+    const token = String(req.query.t || req.body?.t || '');
+    const email = verifyUnsubscribeToken(token, env.UNSUBSCRIBE_SECRET);
+    if (!email) {
+      return res.status(400).send('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Invalid or expired unsubscribe link.</h2></body></html>');
+    }
+    await addOptOut({ email, reason: 'one_click_unsubscribe', source: req.method === 'POST' ? 'rfc8058_one_click' : 'unsubscribe_link' });
+    await writeAudit({ actor: email, action: 'compliance.unsubscribe', entity: 'opt_out', ip: getClientIp(req) });
+    if (req.method === 'POST') {
+      return res.status(200).json({ ok: true, unsubscribed: email });
+    }
+    return res.send(`<!doctype html><html><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:24px;color:#0f172a">
+      <h2 style="margin:0 0 12px">You are unsubscribed</h2>
+      <p style="color:#475569">${escapeHtml(email)} has been permanently removed from all outreach sequences.</p>
+    </body></html>`);
+  } catch (err) {
+    return next(err);
   }
-  await addOptOut({ email, reason: 'one_click_unsubscribe', source: 'unsubscribe_link' });
-  await writeAudit({ actor: email, action: 'compliance.unsubscribe', entity: 'opt_out', ip: getClientIp(req) });
-  res.send(`<!doctype html><html><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:24px;color:#0f172a">
-    <h2 style="margin:0 0 12px">You are unsubscribed</h2>
-    <p style="color:#475569">${escapeHtml(email)} has been permanently removed from all outreach sequences.</p>
-  </body></html>`);
+}
+
+router.get('/unsubscribe', publicLimiter, handleUnsubscribe);
+router.post('/unsubscribe', publicLimiter, express.urlencoded({ extended: false }), handleUnsubscribe);
+
+// --- Public Client Payment Status & Onboarding Pages (never redirect paying clients to Operator Login) ---
+router.get('/payment-status', publicLimiter, (req, res) => {
+  const status = String(req.query.status || 'success').toLowerCase();
+  const dealId = escapeHtml(req.query.deal || '');
+  const isSuccess = status === 'success' || status === 'paid';
+  const heading = isSuccess ? 'Payment Received — Thank You!' : 'Payment Cancelled';
+  const accent = isSuccess ? '#0f766e' : '#b45309';
+  const bg = isSuccess ? '#f0fdfa' : '#fffbeb';
+  const detail = isSuccess
+    ? 'We are verifying your payment via our payment gateway webhook. Once both your e-signature and verified payment settle, your Real Estate Automation Suite onboarding email will arrive automatically within a minute.'
+    : 'Your checkout session was cancelled and no charge was completed. You can use the payment link from your email whenever you are ready.';
+
+  res.status(200).send(`<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${heading}</title></head>
+    <body style="font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:48px 20px">
+      <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:32px">
+        <div style="display:inline-block;padding:6px 12px;border-radius:999px;background:${bg};color:${accent};font-weight:600;font-size:13px;margin-bottom:16px">
+          ${isSuccess ? 'Checkout Complete' : 'Checkout Cancelled'}
+        </div>
+        <h1 style="margin:0 0 12px;font-size:24px">${heading}</h1>
+        <p style="color:#475569;line-height:1.6;margin:0 0 16px">${detail}</p>
+        ${dealId ? `<p style="font-size:13px;color:#64748b">Reference Deal ID: <code>${dealId}</code></p>` : ''}
+      </div>
+    </body></html>`);
+});
+
+router.get('/onboarding-ready', publicLimiter, async (_req, res) => {
+  let companyName = 'Real Estate Automation Studio';
+  let deliveryUrl = '';
+  let calendarUrl = '';
+  try {
+    const settings = await getSettingsRow();
+    if (settings) {
+      companyName = settings.company_name || companyName;
+      deliveryUrl = settings.onboarding_delivery_url || '';
+      calendarUrl = settings.calendar_url || '';
+    }
+  } catch {
+    // Render cleanly even if DB is temporarily unreachable
+  }
+
+  res.status(200).send(`<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Onboarding Ready — ${escapeHtml(companyName)}</title></head>
+    <body style="font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:48px 20px">
+      <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:32px">
+        <div style="display:inline-block;padding:6px 12px;border-radius:999px;background:#f0fdfa;color:#0f766e;font-weight:600;font-size:13px;margin-bottom:16px">
+          Verified &amp; Unlocked
+        </div>
+        <h1 style="margin:0 0 12px;font-size:26px">Welcome to ${escapeHtml(companyName)}</h1>
+        <p style="color:#475569;line-height:1.6">Your electronic service agreement and payment have both been verified. Your turnkey Real Estate Automation Workflow Suite (60-Second Portal Lead Router, CRM Deduplication &amp; Sync, and Multilingual WhatsApp/Email Follow-Up) is ready for deployment.</p>
+        <div style="margin:24px 0;padding:20px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0">
+          <h3 style="margin:0 0 8px;font-size:16px">Next Steps</h3>
+          <ol style="margin:0;padding-left:20px;color:#334155;line-height:1.8">
+            <li>Download or clone the workflow pack using the button below (or reply to your welcome email if you need guided installation).</li>
+            <li>Connect your CRM, portal webhook, and messaging credentials in your own account so you maintain 100% ownership.</li>
+            <li>Run a test lead through the router to confirm sub-60-second response delivery.</li>
+          </ol>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          ${deliveryUrl ? `<a href="${escapeHtml(deliveryUrl)}" target="_blank" rel="noreferrer" style="background:#0f766e;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600">Open Workflow Delivery Pack</a>` : ''}
+          ${calendarUrl ? `<a href="${escapeHtml(calendarUrl)}" target="_blank" rel="noreferrer" style="background:#fff;color:#0f766e;border:1px solid #0f766e;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600">Book Optional Kickoff Call</a>` : ''}
+        </div>
+      </div>
+    </body></html>`);
 });
 
 // --- Built-in Click-to-Accept E-Signature Agreement ---
@@ -59,7 +153,7 @@ router.get('/contract/payment-preview', (req, res) => {
   const dealId = escapeHtml(req.query.deal || '');
   res.send(`<!doctype html><html><body style="font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:24px;color:#0f172a">
     <h2>Dry-Run / Pending Gateway Preview</h2>
-    <p style="color:#475569">Deal ID: <code>${dealId}</code>. Configure RAZORPAY_KEY_ID or STRIPE_SECRET_KEY in .env and switch to LIVE mode to generate real hosted checkout links.</p>
+    <p style="color:#475569">Deal ID: <code>${dealId}</code>. Configure RAZORPAY_KEY_ID, STRIPE_SECRET_KEY, or PAYPAL_CLIENT_ID in your environment variables and switch to LIVE mode to generate real hosted checkout links.</p>
   </body></html>`);
 });
 
@@ -105,6 +199,10 @@ router.get('/contract/:token', publicLimiter, async (req, res, next) => {
 
 router.post('/contract/:token/accept', publicLimiter, express.urlencoded({ extended: false }), async (req, res, next) => {
   try {
+    const isFormSubmit = String(req.headers['content-type'] || '').includes('application/x-www-form-urlencoded');
+    if ((isFormSubmit || req.body?.agree !== undefined) && req.body?.agree !== 'yes' && req.body?.agree !== true) {
+      return res.status(400).json({ error: 'Electronic agreement checkbox acceptance (agree=yes) is required' });
+    }
     const signerName = sanitizeText(req.body?.signerName, 120);
     const signerEmail = sanitizeText(req.body?.signerEmail, 180).toLowerCase();
     if (!signerName || !signerEmail.includes('@')) {
@@ -140,12 +238,13 @@ router.post('/api/webhooks/razorpay', async (req, res, next) => {
     const entity = req.body?.payload?.payment?.entity || req.body?.payload?.payment_link?.entity || {};
     const dealId = entity?.notes?.deal_id || req.body?.payload?.payment_link?.entity?.reference_id;
     if ((event === 'payment.captured' || event === 'payment_link.paid') && dealId) {
+      const currency = String(entity.currency || 'INR').toUpperCase();
       const out = await recordVerifiedPayment({
         dealId,
         provider: 'razorpay',
         externalId: String(entity.id || `rzp_${Date.now()}`),
-        currency: String(entity.currency || 'INR').toUpperCase(),
-        amount: Number(entity.amount || 0) / 100,
+        currency,
+        amount: fromMinorUnits(entity.amount, currency),
         verifiedVia: 'razorpay_hmac_sha256',
         rawPayload: req.body
       });
@@ -166,19 +265,25 @@ router.post('/api/webhooks/stripe', async (req, res, next) => {
     if (!verifyStripeSignature(rawBody, sig, env.STRIPE_WEBHOOK_SECRET)) {
       return res.status(401).json({ error: 'Invalid Stripe webhook signature' });
     }
+    const eventType = req.body?.type || '';
     const obj = req.body?.data?.object || {};
     const dealId = obj?.metadata?.deal_id;
-    if (req.body?.type === 'checkout.session.completed' && dealId) {
+    const isSettled =
+      (eventType === 'checkout.session.completed' && obj.payment_status === 'paid') ||
+      eventType === 'checkout.session.async_payment_succeeded';
+
+    if (isSettled && dealId) {
+      const currency = String(obj.currency || 'USD').toUpperCase();
       const out = await recordVerifiedPayment({
         dealId,
         provider: 'stripe',
         externalId: String(obj.id || `str_${Date.now()}`),
-        currency: String(obj.currency || 'USD').toUpperCase(),
-        amount: Number(obj.amount_total || 0) / 100,
+        currency,
+        amount: fromMinorUnits(obj.amount_total, currency),
         verifiedVia: 'stripe_hmac_sha256',
         rawPayload: req.body
       });
-      await writeAudit({ actor: 'webhook:stripe', action: 'payment.verified', entity: 'deal', entityId: dealId, ip: getClientIp(req) });
+      await writeAudit({ actor: 'webhook:stripe', action: 'payment.verified', entity: 'deal', entityId: dealId, detail: { eventType }, ip: getClientIp(req) });
       return res.json({ ok: true, finalized: out });
     }
     res.json({ ok: true, ignored: true });
@@ -200,7 +305,8 @@ router.post('/api/webhooks/paypal', async (req, res, next) => {
         Authorization: `Basic ${Buffer.from(`${env.PAYPAL_CLIENT_ID}:${env.PAYPAL_CLIENT_SECRET}`).toString('base64')}`,
         'Content-Type': 'application/x-www-form-urlencoded'
       },
-      body: 'grant_type=client_credentials'
+      body: 'grant_type=client_credentials',
+      signal: AbortSignal.timeout(12000)
     });
     if (!tokenRes.ok) return res.status(401).json({ error: 'PayPal auth failed' });
     const { access_token: accessToken } = await tokenRes.json();
@@ -216,7 +322,8 @@ router.post('/api/webhooks/paypal', async (req, res, next) => {
         transmission_time: req.headers['paypal-transmission-time'],
         webhook_id: env.PAYPAL_WEBHOOK_ID,
         webhook_event: req.body
-      })
+      }),
+      signal: AbortSignal.timeout(12000)
     });
     const verifyData = await verifyRes.json();
     if (verifyData?.verification_status !== 'SUCCESS') {
@@ -234,6 +341,7 @@ router.post('/api/webhooks/paypal', async (req, res, next) => {
         verifiedVia: 'paypal_api_verify',
         rawPayload: req.body
       });
+      await writeAudit({ actor: 'webhook:paypal', action: 'payment.verified', entity: 'deal', entityId: dealId, ip: getClientIp(req) });
       return res.json({ ok: true, finalized: out });
     }
     res.json({ ok: true, ignored: true });
@@ -269,7 +377,8 @@ router.post('/api/webhooks/whatsapp', async (req, res, next) => {
         leadId: rows[0]?.id || null,
         publicSessionId: rows[0] ? null : `wa_${msg.from}`,
         channel: 'whatsapp',
-        body: msg.text.body
+        body: msg.text.body,
+        senderPhone: String(msg.from)
       });
     }
     res.json({ ok: true });
@@ -291,9 +400,17 @@ const JOB_TO_AGENT = {
 router.post('/api/cron/tick', requireCronSecret, async (req, res, next) => {
   try {
     const order = ['pricing', 'marketing', 'negotiation', 'closing', 'compliance'];
+    if (req.body?.includeDiscover === true) {
+      order.unshift('lead_hunter');
+    }
     const results = {};
     for (const agent of order) {
-      results[agent] = await runAgent(agent, { trigger: 'cron', actor: 'cron:tick', ip: getClientIp(req) });
+      results[agent] = await runAgent(agent, {
+        trigger: 'cron',
+        actor: 'cron:tick',
+        ip: getClientIp(req),
+        params: agent === 'lead_hunter' ? (req.body?.discoverParams || {}) : {}
+      });
     }
     res.json({ ok: true, results });
   } catch (err) {

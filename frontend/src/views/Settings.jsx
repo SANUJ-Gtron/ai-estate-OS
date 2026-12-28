@@ -61,7 +61,11 @@ export default function Settings({ onModeSync, notify }) {
       setForm(res.settings);
       notify('Settings saved.');
     } catch (err) {
-      notify(err.message, 'error');
+      if (err.status === 412 && Array.isArray(err.data?.failing)) {
+        setFailingModal(err.data.failing);
+      } else {
+        notify(err.message, 'error');
+      }
     }
   }
 
@@ -164,7 +168,7 @@ export default function Settings({ onModeSync, notify }) {
         </Card>
 
         <div className="stack-3">
-          <Card title="Connected Environment Integrations" subtitle="Configured via .env / Vercel Environment Variables (never stored in browser)">
+          <Card title="Connected Environment Integrations" subtitle="Configured via Render / .env Environment Variables (never stored in browser)">
             <div className="stack-2">
               {integrations.map((intg) => (
                 <div key={intg.key} className="wf-detail row-between">

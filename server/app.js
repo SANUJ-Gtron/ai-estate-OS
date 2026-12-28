@@ -20,7 +20,20 @@ export function createApp() {
   app.set('trust proxy', 1);
 
   app.use(helmet({
-    contentSecurityPolicy: false // Inline styles used by server-rendered contract/unsubscribe pages
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'https:'],
+        connectSrc: ["'self'"],
+        fontSrc: ["'self'", 'data:'],
+        objectSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"]
+      }
+    }
   }));
 
   app.use(cookieParser());
@@ -48,7 +61,7 @@ export function createApp() {
     }
   });
 
-  // Public contracts, unsubscribe, webhooks, cron, web chat
+  // Public contracts, unsubscribe, payment status, onboarding, webhooks, cron, web chat
   app.use(publicRoutes);
 
   // Authenticated session routes
@@ -71,7 +84,9 @@ export function createApp() {
       req.path.startsWith('/api/') ||
       req.path === '/contract' ||
       req.path.startsWith('/contract/') ||
-      req.path === '/unsubscribe'
+      req.path === '/unsubscribe' ||
+      req.path === '/payment-status' ||
+      req.path === '/onboarding-ready'
     ) {
       return next();
     }

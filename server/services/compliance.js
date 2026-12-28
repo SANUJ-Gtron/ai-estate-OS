@@ -1,5 +1,8 @@
+import dns from 'node:dns/promises';
 import { query } from '../db/pool.js';
 import { loadEnv } from '../config/env.js';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 const SPAM_TRIGGERS = [
   { re: /\bfree money\b|\b100% guaranteed\b|\bact now\b|\blimited time only\b|\burgent response\b/i, weight: 20, label: 'High-pressure spam phrase' },
@@ -37,6 +40,31 @@ export function scoreSpam({ subject = '', body = '' }) {
   const clamped = Math.min(100, score);
   const verdict = clamped >= 60 ? 'blocked' : clamped >= 30 ? 'risky' : 'good';
   return { score: clamped, verdict, issues };
+}
+
+export async function checkDomainEmailAuth(emailOrDomain) {
+  const domain = (String(emailOrDomain || '').includes('@')
+    ? String(emailOrDomain).split('@')[1]
+    : String(emailOrDomain || '')
+  ).trim().toLowerCase();
+  if (!domain || !domain.includes('.')) {
+    return { domain: '', spf: false, dmarc: false };
+  }
+  let spf = false;
+  let dmarc = false;
+  try {
+    const txt = await dns.resolveTxt(domain);
+    spf = txt.some((chunks) => /v=spf1\b/i.test(chunks.join('')));
+  } catch {
+    spf = false;
+  }
+  try {
+    const dmarcTxt = await dns.resolveTxt(`_dmarc.${domain}`);
+    dmarc = dmarcTxt.some((chunks) => /v=DMARC1\b/i.test(chunks.join('')));
+  } catch {
+    dmarc = false;
+  }
+  return { domain, spf, dmarc };
 }
 
 export async function getSettingsRow() {
@@ -120,7 +148,7 @@ export async function addOptOut({ email = '', phone = '', reason = 'user_request
   );
   // Also transition matching leads to opted_out
   await query(
-    `UPDATE leads SET stage = 'opted_out', updated_at = NOW()
+    `UPDATE leads SET stage = 'opted_out', next_action_at = NULL, updated_at = NOW()
      WHERE ($1 <> '' AND LOWER(email) = $1)
         OR ($2 <> '' AND REGEXP_REPLACE(phone, '[^0-9+]', '', 'g') = $2)`,
     [cleanEmail, cleanPhone]
@@ -152,19 +180,29 @@ export function canOutreachLead(lead, settingsRow, channel = 'email') {
   return { allowed: true, reason: 'ok' };
 }
 
-export async function evaluateLaunchChecklist() {
+export async function evaluateLaunchChecklist(settingsOverride = null) {
   const env = loadEnv();
-  const s = await getSettingsRow();
+  const s = settingsOverride || await getSettingsRow();
   const { rows: userRows } = await query(`SELECT COUNT(*)::int AS cnt FROM users`);
   const { rows: budgetRows } = await query(`SELECT COALESCE(SUM(amount_inr), 0)::int AS total FROM budget_ledger`);
   const spentInr = Number(budgetRows[0]?.total || 0);
 
-  const hasPaymentWebhook = Boolean(
-    env.RAZORPAY_WEBHOOK_SECRET || env.STRIPE_WEBHOOK_SECRET || env.PAYPAL_WEBHOOK_ID
-  );
+  const razorpayReady = Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET && env.RAZORPAY_WEBHOOK_SECRET);
+  const stripeReady = Boolean(env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET);
+  const paypalReady = Boolean(env.PAYPAL_CLIENT_ID && env.PAYPAL_CLIENT_SECRET && env.PAYPAL_WEBHOOK_ID);
+  const hasPaymentGateway = razorpayReady || stripeReady || paypalReady;
+  const readyGateways = [razorpayReady ? 'Razorpay' : null, stripeReady ? 'Stripe' : null, paypalReady ? 'PayPal' : null].filter(Boolean);
+
   const hasSmtp = Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
   const hasLlm = Boolean(env.GEMINI_API_KEY || env.GROQ_API_KEY || env.OPENROUTER_API_KEY);
   const hasStrongCron = Boolean(env.CRON_SECRET && !env.CRON_SECRET.startsWith('dev-only-'));
+  const senderValid = EMAIL_RE.test(String(s.sender_email || '').trim());
+  const addressValid = Boolean(s.physical_address && s.physical_address.trim().length >= 10);
+
+  let dnsAuth = { domain: '', spf: false, dmarc: false };
+  if (senderValid && env.NODE_ENV !== 'test') {
+    dnsAuth = await checkDomainEmailAuth(s.sender_email);
+  }
 
   const items = [
     {
@@ -177,22 +215,26 @@ export async function evaluateLaunchChecklist() {
     {
       key: 'sender_identity',
       label: 'Sender email & physical address set (CAN-SPAM / GDPR)',
-      ok: Boolean(s.sender_email && s.sender_email.includes('@') && s.physical_address && s.physical_address.trim().length >= 10),
-      detail: s.physical_address ? 'Sender identity and physical mailing address configured.' : 'Add sender email and physical business address in Settings.',
+      ok: senderValid && addressValid,
+      detail: senderValid && addressValid
+        ? 'Sender identity and physical mailing address configured.'
+        : 'Add a valid sender email and physical business address (10+ chars) in Settings.',
       required: true
     },
     {
       key: 'smtp_configured',
       label: 'Outbound SMTP mailbox configured (own domain)',
       ok: hasSmtp,
-      detail: hasSmtp ? `SMTP ready via ${env.SMTP_HOST}. Ensure SPF, DKIM, and DMARC DNS records are published.` : 'Set SMTP_HOST, SMTP_USER, SMTP_PASS in environment variables.',
+      detail: hasSmtp ? `SMTP ready via ${env.SMTP_HOST}:${env.SMTP_PORT}.` : 'Set SMTP_HOST, SMTP_USER, SMTP_PASS in environment variables.',
       required: true
     },
     {
       key: 'payment_webhook',
-      label: 'Payment gateway webhook secret configured',
-      ok: hasPaymentWebhook,
-      detail: hasPaymentWebhook ? 'HMAC-verified payment webhook active.' : 'Configure RAZORPAY_WEBHOOK_SECRET (or Stripe/PayPal) so deals auto-close only on verified payment.',
+      label: 'Payment gateway API + webhook secret configured',
+      ok: hasPaymentGateway,
+      detail: hasPaymentGateway
+        ? `Ready gateways: ${readyGateways.join(', ')} (checkout link + HMAC webhook verified).`
+        : 'Configure full API keys AND webhook secret for Razorpay, Stripe, or PayPal before going live.',
       required: true
     },
     {
@@ -210,6 +252,15 @@ export async function evaluateLaunchChecklist() {
       required: true
     },
     {
+      key: 'dns_email_auth',
+      label: 'Sender domain SPF & DMARC DNS records (recommended)',
+      ok: dnsAuth.spf && dnsAuth.dmarc,
+      detail: !senderValid
+        ? 'Configure Sender Email first to check SPF & DMARC DNS TXT records.'
+        : `Domain ${dnsAuth.domain || s.sender_email.split('@')[1]}: SPF ${dnsAuth.spf ? 'PASS' : 'MISSING'}, DMARC ${dnsAuth.dmarc ? 'PASS' : 'MISSING'}.`,
+      required: false
+    },
+    {
       key: 'llm_provider',
       label: 'Free-tier LLM API key configured (optional)',
       ok: hasLlm,
@@ -220,7 +271,7 @@ export async function evaluateLaunchChecklist() {
       key: 'imap_configured',
       label: 'Inbound IMAP reply reader configured (optional)',
       ok: Boolean(env.IMAP_HOST && env.IMAP_USER && env.IMAP_PASS),
-      detail: env.IMAP_HOST ? `Polling replies from ${env.IMAP_HOST}.` : 'Optional: add IMAP_* env vars so email replies trigger autonomous negotiation.',
+      detail: env.IMAP_HOST ? `Polling known-lead replies from ${env.IMAP_HOST}.` : 'Optional: add IMAP_* env vars so email replies trigger autonomous negotiation.',
       required: false
     }
   ];

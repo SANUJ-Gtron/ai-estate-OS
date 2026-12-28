@@ -1,12 +1,12 @@
-import { query } from '../db/pool.js';
+import { query, withTransaction } from '../db/pool.js';
 import { loadEnv } from '../config/env.js';
 
 const RECOMMENDED_ITEMS = [
   { item: '.in Custom Domain (1 year)', estInr: 599, note: 'Dedicated outreach domain (Cloudflare / Porkbun / Namecheap) for SPF/DKIM/DMARC reputation.' },
   { item: 'Zoho Mail Lite (1–2 months)', estInr: 140, note: 'Approx. ₹69/user/mo with SMTP + IMAP access (Zoho Free has no SMTP).' },
-  { item: 'Vercel Hobby + Supabase Free + GitHub Actions', estInr: 0, note: 'Frontend, serverless API, Postgres with RLS, and hourly cron at ₹0.' },
+  { item: 'Render Web Service + Supabase Free + GitHub Actions', estInr: 0, note: 'Express API + React UI on Render, Postgres with RLS on Supabase, and hourly cron at ₹0.' },
   { item: 'Gemini / Groq / OpenRouter Free Tier + OSM Overpass', estInr: 0, note: 'LLM inference with DB cache + free global real estate discovery.' },
-  { item: 'Razorpay Payment Links + Built-in Click-to-Accept E-Sign', estInr: 0, note: '₹0 upfront; transaction fee only when a client pays.' }
+  { item: 'Razorpay / Stripe / PayPal + Built-in Click-to-Accept E-Sign', estInr: 0, note: '₹0 upfront; transaction fee only when a client pays.' }
 ];
 
 export async function incrementUsage(metric, delta = 1) {
@@ -70,20 +70,23 @@ export async function addBudgetExpense({ item, category = 'infrastructure', amou
     throw err;
   }
 
-  const { rows } = await query(`SELECT COALESCE(SUM(amount_inr), 0) AS total FROM budget_ledger`);
-  const currentTotal = Number(rows[0].total);
-  if (currentTotal + amount > capInr) {
-    const err = new Error(
-      `Budget Guard blocked expense: ₹${currentTotal} + ₹${amount} exceeds hard ₹${capInr} cap (₹${Math.max(0, capInr - currentTotal)} remaining).`
-    );
-    err.status = 409;
-    throw err;
-  }
+  await withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(420002)`);
+    const { rows } = await client.query(`SELECT COALESCE(SUM(amount_inr), 0) AS total FROM budget_ledger`);
+    const currentTotal = Number(rows[0].total);
+    if (currentTotal + amount > capInr) {
+      const err = new Error(
+        `Budget Guard blocked expense: ₹${currentTotal} + ₹${amount} exceeds hard ₹${capInr} cap (₹${Math.max(0, capInr - currentTotal)} remaining).`
+      );
+      err.status = 409;
+      throw err;
+    }
 
-  await query(
-    `INSERT INTO budget_ledger (item, category, amount_inr, note) VALUES ($1, $2, $3, $4)`,
-    [item, category, amount, note]
-  );
+    await client.query(
+      `INSERT INTO budget_ledger (item, category, amount_inr, note) VALUES ($1, $2, $3, $4)`,
+      [item, category, amount, note]
+    );
+  });
   return getBudgetSummary();
 }
 

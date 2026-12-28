@@ -7,11 +7,15 @@ export const SESSION_COOKIE = 'reaos_sid';
 const ROLE_RANK = { viewer: 1, operator: 2, admin: 3, owner: 4 };
 
 export function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim().slice(0, 64);
+  if (typeof req?.ip === 'string' && req.ip.trim().length > 0) {
+    return req.ip.trim().slice(0, 64);
   }
-  return String(req.socket?.remoteAddress || '').slice(0, 64);
+  const fwd = req?.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    const hops = fwd.split(',').map((s) => s.trim()).filter(Boolean);
+    return String(hops[hops.length - 1] || '').slice(0, 64);
+  }
+  return String(req?.socket?.remoteAddress || '').slice(0, 64);
 }
 
 export async function writeAudit({ actor = 'system', action, entity = '', entityId = '', detail = {}, ip = '' }) {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { TrendingUp, Calculator, ShieldAlert } from 'lucide-react';
+import { TrendingUp, Calculator, ShieldAlert, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../api.js';
 import { formatInr, formatMoney, absoluteTime } from '../lib/format.js';
 import { Card, Badge, Button, Field, Modal } from '../components/ui.jsx';
@@ -9,6 +9,7 @@ export default function Pricing({ notify }) {
   const [cfg, setCfg] = useState({ baseInr: 60000, maxDiscountPct: 12, escalationPct: 10, escalateEveryDays: 30, escalateEveryClients: 5 });
   const [confirmDecreaseOpen, setConfirmDecreaseOpen] = useState(false);
   const [escalateModalOpen, setEscalateModalOpen] = useState(false);
+  const [syncingFx, setSyncingFx] = useState(false);
 
   // Live calculator
   const [calcCountry, setCalcCountry] = useState('US');
@@ -20,21 +21,25 @@ export default function Pricing({ notify }) {
   const [editMult, setEditMult] = useState('');
   const [editFx, setEditFx] = useState('');
 
+  const syncFormFromState = useCallback((res) => {
+    setData(res);
+    setCfg({
+      baseInr: res.config.currentBaseInr,
+      maxDiscountPct: res.config.maxDiscountPct,
+      escalationPct: res.config.escalationPct,
+      escalateEveryDays: res.config.escalateEveryDays,
+      escalateEveryClients: res.config.escalateEveryClients
+    });
+  }, []);
+
   const load = useCallback(async () => {
     try {
       const res = await apiFetch('/api/pricing');
-      setData(res);
-      setCfg({
-        baseInr: res.config.currentBaseInr,
-        maxDiscountPct: res.config.maxDiscountPct,
-        escalationPct: res.config.escalationPct,
-        escalateEveryDays: res.config.escalateEveryDays,
-        escalateEveryClients: res.config.escalateEveryClients
-      });
+      syncFormFromState(res);
     } catch (err) {
       notify(err.message, 'error');
     }
-  }, [notify]);
+  }, [notify, syncFormFromState]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -60,7 +65,7 @@ export default function Pricing({ notify }) {
         method: 'PUT',
         body: { ...cfg, confirmDecrease }
       });
-      setData(res);
+      syncFormFromState(res);
       setConfirmDecreaseOpen(false);
       notify('Pricing rules saved.');
     } catch (err) {
@@ -75,11 +80,24 @@ export default function Pricing({ notify }) {
   async function triggerEscalateNow() {
     try {
       const res = await apiFetch('/api/pricing/escalate-now', { method: 'POST', body: {} });
-      setData(res);
+      syncFormFromState(res);
       setEscalateModalOpen(false);
       notify(`Base price escalated to ${formatInr(res.config.currentBaseInr)}.`);
     } catch (err) {
       notify(err.message, 'error');
+    }
+  }
+
+  async function syncFxRates() {
+    setSyncingFx(true);
+    try {
+      const res = await apiFetch('/api/pricing/sync-fx', { method: 'POST', body: {} });
+      syncFormFromState(res);
+      notify(`Synced ${res.fxSync?.updated || 0} live FX rates (${res.fxSync?.date || 'today'}).`);
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setSyncingFx(false);
     }
   }
 
@@ -106,9 +124,14 @@ export default function Pricing({ notify }) {
           <h2>Dynamic Global Pricing & Floor Control</h2>
           <p className="card-subtitle">India ₹60,000 anchor · PPP market scaling · Monotonic schedule-based increases only.</p>
         </div>
-        <Button variant="primary" onClick={() => setEscalateModalOpen(true)}>
-          <TrendingUp size={14} strokeWidth={1.75} /> Escalate Price Now
-        </Button>
+        <div className="row">
+          <Button size="sm" onClick={syncFxRates} disabled={syncingFx}>
+            <RefreshCw size={14} strokeWidth={1.75} /> {syncingFx ? 'Syncing FX...' : 'Sync Live FX'}
+          </Button>
+          <Button variant="primary" onClick={() => setEscalateModalOpen(true)}>
+            <TrendingUp size={14} strokeWidth={1.75} /> Escalate Price Now
+          </Button>
+        </div>
       </div>
 
       <div className="grid-2">

@@ -6,12 +6,37 @@ import { sanitizeText } from '../lib/security.js';
 import { requireAuth, requireCsrfHeader, getClientIp, writeAudit } from '../middleware/auth.js';
 import { runAgent, formatRunRow } from '../agents/runner.js';
 import { simulateNegotiation, processInboundMessage } from '../agents/negotiation.js';
-import { getPricingState, updatePricingConfig, updateCountryPricing, calculateQuote, evaluateAndEscalatePrice } from '../services/pricing.js';
+import { parseLeadsCsv, computeLeadScore } from '../agents/leadHunter.js';
+import {
+  getPricingState,
+  updatePricingConfig,
+  updateCountryPricing,
+  calculateQuote,
+  evaluateAndEscalatePrice,
+  syncLiveFxRates
+} from '../services/pricing.js';
 import { getSettingsRow, formatSettings, getWarmupStatus, evaluateLaunchChecklist, addOptOut, scoreSpam } from '../services/compliance.js';
 import { getBudgetSummary, addBudgetExpense, deleteBudgetExpense } from '../services/budget.js';
-import { sendEmail } from '../services/channels.js';
+import { sendEmail, sendWhatsAppMessage } from '../services/channels.js';
 
 const router = express.Router();
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_STAGES = new Set([
+  'discovered', 'enriched', 'enrolled', 'contacted', 'replied',
+  'negotiating', 'contract_sent', 'closed_won', 'onboarded',
+  'opted_out', 'disqualified', 'exception'
+]);
+
+function isUuid(val) {
+  return UUID_RE.test(String(val || ''));
+}
+
+function safeClampedInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
 
 const KANBAN_STAGES = [
   { key: 'discovered', label: 'Discovered' },
@@ -169,11 +194,73 @@ router.post('/leads', requireAuth('operator'), async (req, res, next) => {
   }
 });
 
+// Bulk CSV / JSON lead importer (complements OSM & Google Places discovery)
+router.post('/leads/import', requireAuth('operator'), async (req, res, next) => {
+  try {
+    const defaultCountry = String(req.body?.country || 'IN').toUpperCase().slice(0, 2) || 'IN';
+    const defaultCity = sanitizeText(req.body?.city || '', 80);
+    let items = [];
+    if (typeof req.body?.csv === 'string' && req.body.csv.trim()) {
+      items = parseLeadsCsv(req.body.csv, { defaultCountry, defaultCity });
+    } else if (Array.isArray(req.body?.leads)) {
+      items = req.body.leads.slice(0, 500).map((r) => ({
+        company: sanitizeText(r.company || '', 160),
+        name: sanitizeText(r.name || '', 120),
+        email: sanitizeText(r.email || '', 180).toLowerCase(),
+        phone: sanitizeText(r.phone || '', 60),
+        website: sanitizeText(r.website || '', 240),
+        country: String(r.country || defaultCountry).toUpperCase().slice(0, 2) || defaultCountry,
+        city: sanitizeText(r.city || defaultCity, 80),
+        notes: sanitizeText(r.notes || '', 2000),
+        source: 'csv_import'
+      })).filter((r) => r.company);
+    }
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'No valid leads found. Include a "company" column header in CSV.' });
+    }
+
+    let inserted = 0;
+    let duplicates = 0;
+    for (const item of items) {
+      const score = computeLeadScore({
+        email: item.email,
+        phone: item.phone,
+        website: item.website,
+        mxValid: null,
+        techGaps: item.website ? [] : ['no_website'],
+        sizeSignal: null
+      });
+      const dedupeKey = `${item.country}:${item.city.toLowerCase()}:${item.company.toLowerCase().replace(/[^a-z0-9]+/g, '')}`;
+      const { rowCount } = await query(
+        `INSERT INTO leads (company, name, email, phone, website, country, city, source, score, stage, notes, dedupe_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'discovered', $10, $11)
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [item.company, item.name, item.email, item.phone, item.website, item.country, item.city, item.source, score, item.notes || '', dedupeKey]
+      );
+      if (rowCount > 0) inserted += 1;
+      else duplicates += 1;
+    }
+
+    await writeAudit({ actor: req.user.email, action: 'lead.import', entity: 'lead', detail: { total: items.length, inserted, duplicates }, ip: getClientIp(req) });
+    res.status(201).json({ total: items.length, inserted, duplicates });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.patch('/leads/:id', requireAuth('operator'), async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid lead ID format' });
     const updates = [];
     const vals = [];
-    if (req.body.stage) { vals.push(String(req.body.stage)); updates.push(`stage = $${vals.length}`); }
+    if (req.body.stage !== undefined) {
+      const st = String(req.body.stage);
+      if (!VALID_STAGES.has(st)) {
+        return res.status(400).json({ error: `Invalid stage: ${st}` });
+      }
+      vals.push(st);
+      updates.push(`stage = $${vals.length}`);
+    }
     if (req.body.notes !== undefined) { vals.push(sanitizeText(req.body.notes, 2000)); updates.push(`notes = $${vals.length}`); }
     if (req.body.consentWhatsapp !== undefined) { vals.push(Boolean(req.body.consentWhatsapp)); updates.push(`consent_whatsapp = $${vals.length}`); }
     if (!updates.length) return res.status(400).json({ error: 'No fields to update' });
@@ -193,10 +280,18 @@ router.patch('/leads/:id', requireAuth('operator'), async (req, res, next) => {
 
 router.get('/pipeline', async (_req, res, next) => {
   try {
-    const { rows } = await query(
-      `SELECT * FROM leads WHERE stage = ANY($1::text[]) ORDER BY score DESC, updated_at DESC`,
-      [KANBAN_STAGES.map((s) => s.key)]
-    );
+    const stageKeys = KANBAN_STAGES.map((s) => s.key);
+    const [{ rows }, { rows: countRows }] = await Promise.all([
+      query(
+        `SELECT * FROM leads WHERE stage = ANY($1::text[]) ORDER BY score DESC, updated_at DESC`,
+        [stageKeys]
+      ),
+      query(
+        `SELECT stage, COUNT(*)::int AS cnt FROM leads WHERE stage = ANY($1::text[]) GROUP BY stage`,
+        [stageKeys]
+      )
+    ]);
+    const totalByStage = Object.fromEntries(countRows.map((r) => [r.stage, r.cnt]));
     const grouped = Object.fromEntries(KANBAN_STAGES.map((s) => [s.key, []]));
     for (const r of rows) {
       if (grouped[r.stage] && grouped[r.stage].length < 50) {
@@ -207,7 +302,7 @@ router.get('/pipeline', async (_req, res, next) => {
       stages: KANBAN_STAGES.map((s) => ({
         key: s.key,
         label: s.label,
-        count: grouped[s.key].length,
+        count: totalByStage[s.key] || 0,
         leads: grouped[s.key]
       }))
     });
@@ -362,6 +457,7 @@ router.get('/outreach', async (req, res, next) => {
 
 router.post('/outreach/:id/complete', requireAuth('operator'), async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid outreach task ID' });
     const { rows } = await query(
       `UPDATE outreach_messages SET status = 'done', sent_at = NOW() WHERE id = $1 RETURNING *`,
       [req.params.id]
@@ -404,6 +500,7 @@ router.get('/conversations', async (req, res, next) => {
 
 router.get('/conversations/:id', async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid conversation ID' });
     const [{ rows: convRows }, { rows: msgRows }, { rows: negRows }] = await Promise.all([
       query(`SELECT c.*, COALESCE(l.company, 'Web Visitor') AS company FROM conversations c LEFT JOIN leads l ON l.id = c.lead_id WHERE c.id = $1`, [req.params.id]),
       query(`SELECT id, direction, body, language, intent, status, created_at FROM messages WHERE conversation_id = $1 ORDER BY created_at ASC`, [req.params.id]),
@@ -433,31 +530,45 @@ router.get('/conversations/:id', async (req, res, next) => {
 
 router.post('/conversations/:id/reply', requireAuth('operator'), async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid conversation ID' });
     const body = sanitizeText(req.body?.body, 4000);
     if (!body) return res.status(400).json({ error: 'Reply body is required' });
     const { rows: convRows } = await query(
-      `SELECT c.*, l.email AS lead_email, l.company FROM conversations c LEFT JOIN leads l ON l.id = c.lead_id WHERE c.id = $1`,
+      `SELECT c.*, l.email AS lead_email, l.phone AS lead_phone, l.company
+       FROM conversations c
+       LEFT JOIN leads l ON l.id = c.lead_id
+       WHERE c.id = $1`,
       [req.params.id]
     );
     if (!convRows[0]) return res.status(404).json({ error: 'Conversation not found' });
+    const conv = convRows[0];
     const settings = await getSettingsRow();
+    const dryRun = settings.mode !== 'live';
     let status = 'sent';
-    if (convRows[0].channel === 'email' && convRows[0].lead_email) {
+
+    if (conv.channel === 'email' && conv.lead_email) {
       const r = await sendEmail({
-        to: convRows[0].lead_email,
-        subject: `Re: ${convRows[0].company || 'Your inquiry'}`,
+        to: conv.lead_email,
+        subject: `Re: ${conv.company || 'Your inquiry'}`,
         text: body,
         fromName: settings.sender_name,
         fromEmail: settings.sender_email,
-        dryRun: settings.mode !== 'live'
+        dryRun
       });
       status = r.status;
+    } else if (conv.channel === 'whatsapp') {
+      const waPhone = conv.lead_phone || (conv.public_session_id?.startsWith('wa_') ? conv.public_session_id.slice(3) : '');
+      if (waPhone) {
+        const r = await sendWhatsAppMessage({ toPhone: waPhone, body, dryRun });
+        status = r.status;
+      }
     }
+
     const { rows } = await query(
       `INSERT INTO messages (conversation_id, direction, body, language, intent, status)
        VALUES ($1, 'out', $2, $3, 'manual_override', $4)
        RETURNING id, direction, body, language, intent, status, created_at`,
-      [req.params.id, body, convRows[0].language || 'en', status]
+      [req.params.id, body, conv.language || 'en', status]
     );
     await query(`UPDATE conversations SET last_message_at = NOW(), last_message_preview = $2 WHERE id = $1`, [req.params.id, body.slice(0, 140)]);
     res.status(201).json({
@@ -488,11 +599,15 @@ router.post('/conversations/inbound', requireAuth('operator'), async (req, res, 
   try {
     const body = sanitizeText(req.body?.body, 2000);
     if (!body) return res.status(400).json({ error: 'body is required' });
+    if (req.body?.leadId && !isUuid(req.body.leadId)) {
+      return res.status(400).json({ error: 'Invalid leadId format' });
+    }
     const out = await processInboundMessage({
       leadId: req.body?.leadId || null,
       channel: req.body?.channel || 'email',
       body,
-      senderEmail: req.body?.senderEmail || ''
+      senderEmail: req.body?.senderEmail || '',
+      senderPhone: req.body?.senderPhone || ''
     });
     res.json(out);
   } catch (err) {
@@ -549,6 +664,16 @@ router.post('/pricing/escalate-now', requireAuth('admin'), async (req, res, next
   }
 });
 
+router.post('/pricing/sync-fx', requireAuth('admin'), async (req, res, next) => {
+  try {
+    const state = await syncLiveFxRates();
+    await writeAudit({ actor: req.user.email, action: 'pricing.sync_fx', entity: 'country_pricing', detail: state.fxSync, ip: getClientIp(req) });
+    res.json(state);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // --- Deals ---
 router.get('/deals', async (_req, res, next) => {
   try {
@@ -580,6 +705,25 @@ router.get('/deals', async (_req, res, next) => {
         createdAt: d.created_at
       }))
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/deals/:id/cancel', requireAuth('admin'), async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid deal ID' });
+    const { rows } = await query(
+      `UPDATE deals SET status = 'cancelled'
+       WHERE id = $1 AND status IN ('terms_accepted', 'contract_sent')
+       RETURNING *`,
+      [req.params.id]
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ error: 'Pending deal not found (already closed or cancelled)' });
+    }
+    await writeAudit({ actor: req.user.email, action: 'deal.cancel', entity: 'deal', entityId: rows[0].id, ip: getClientIp(req) });
+    res.json({ ok: true, id: rows[0].id, status: rows[0].status });
   } catch (err) {
     next(err);
   }
@@ -622,6 +766,7 @@ router.get('/exceptions', async (req, res, next) => {
 
 router.post('/exceptions/:id/resolve', requireAuth('operator'), async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid exception ID' });
     const resolution = sanitizeText(req.body?.resolution || 'Reviewed by operator', 1000);
     const action = ['approve', 'reject', 'dismiss'].includes(req.body?.action) ? req.body.action : 'dismiss';
     const { rows } = await query(
@@ -632,12 +777,37 @@ router.post('/exceptions/:id/resolve', requireAuth('operator'), async (req, res,
       [req.params.id, resolution, action]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Exception not found' });
-    await writeAudit({ actor: req.user.email, action: 'exception.resolve', entity: 'exception', entityId: rows[0].id, detail: { action, resolution }, ip: getClientIp(req) });
+    const exc = rows[0];
+
+    // Apply workflow state transition to the linked lead & escalated conversation
+    if (exc.lead_id) {
+      if (action === 'approve' || action === 'dismiss') {
+        await query(
+          `UPDATE leads SET stage = 'negotiating', updated_at = NOW() WHERE id = $1 AND stage = 'exception'`,
+          [exc.lead_id]
+        );
+        await query(
+          `UPDATE conversations SET status = 'negotiating' WHERE lead_id = $1 AND status = 'escalated'`,
+          [exc.lead_id]
+        );
+      } else if (action === 'reject' && ['below_floor', 'legal_flag'].includes(exc.type)) {
+        await query(
+          `UPDATE leads SET stage = 'disqualified', updated_at = NOW() WHERE id = $1 AND stage = 'exception'`,
+          [exc.lead_id]
+        );
+        await query(
+          `UPDATE conversations SET status = 'closed' WHERE lead_id = $1 AND status = 'escalated'`,
+          [exc.lead_id]
+        );
+      }
+    }
+
+    await writeAudit({ actor: req.user.email, action: 'exception.resolve', entity: 'exception', entityId: exc.id, detail: { action, resolution }, ip: getClientIp(req) });
     res.json({
       exception: {
-        id: rows[0].id, type: rows[0].type, severity: rows[0].severity,
-        leadId: rows[0].lead_id, title: rows[0].title, detail: rows[0].detail,
-        status: rows[0].status, createdAt: rows[0].created_at, resolvedAt: rows[0].resolved_at, resolution: rows[0].resolution
+        id: exc.id, type: exc.type, severity: exc.severity,
+        leadId: exc.lead_id, title: exc.title, detail: exc.detail,
+        status: exc.status, createdAt: exc.created_at, resolvedAt: exc.resolved_at, resolution: exc.resolution
       }
     });
   } catch (err) {
@@ -673,6 +843,7 @@ router.post('/budget/ledger', requireAuth('admin'), async (req, res, next) => {
 
 router.delete('/budget/ledger/:id', requireAuth('admin'), async (req, res, next) => {
   try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'Invalid ledger item ID' });
     const summary = await deleteBudgetExpense(req.params.id);
     await writeAudit({ actor: req.user.email, action: 'budget.delete', entity: 'budget_ledger', entityId: req.params.id, ip: getClientIp(req) });
     res.json(summary);
@@ -697,8 +868,31 @@ router.get('/settings', async (_req, res, next) => {
 router.put('/settings', requireAuth('admin'), async (req, res, next) => {
   try {
     const b = req.body || {};
-    if (b.mode === 'live') {
-      const checklist = await evaluateLaunchChecklist();
+    const cur = await getSettingsRow();
+
+    const nextMode = b.mode === 'live' || b.mode === 'dry_run' ? b.mode : cur.mode;
+    const merged = {
+      ...cur,
+      mode: nextMode,
+      company_name: b.companyName !== undefined ? sanitizeText(b.companyName, 160) : cur.company_name,
+      sender_name: b.senderName !== undefined ? sanitizeText(b.senderName, 120) : cur.sender_name,
+      sender_email: b.senderEmail !== undefined ? sanitizeText(b.senderEmail, 180).toLowerCase() : cur.sender_email,
+      physical_address: b.physicalAddress !== undefined ? sanitizeText(b.physicalAddress, 400) : cur.physical_address,
+      warmup_start: b.warmupStart !== undefined ? safeClampedInt(b.warmupStart, 1, 50, cur.warmup_start) : cur.warmup_start,
+      warmup_increment: b.warmupIncrement !== undefined ? safeClampedInt(b.warmupIncrement, 1, 25, cur.warmup_increment) : cur.warmup_increment,
+      warmup_max_cap: b.warmupMaxCap !== undefined ? safeClampedInt(b.warmupMaxCap, 5, 200, cur.warmup_max_cap) : cur.warmup_max_cap,
+      min_lead_score: b.minLeadScore !== undefined ? safeClampedInt(b.minLeadScore, 0, 100, cur.min_lead_score) : cur.min_lead_score,
+      blocked_countries: Array.isArray(b.blockedCountries) ? b.blockedCountries.map((c) => String(c).toUpperCase().trim()).filter(Boolean) : cur.blocked_countries,
+      consent_required_countries: Array.isArray(b.consentRequiredCountries) ? b.consentRequiredCountries.map((c) => String(c).toUpperCase().trim()).filter(Boolean) : cur.consent_required_countries,
+      ai_disclosure: b.aiDisclosure !== undefined ? Boolean(b.aiDisclosure) : cur.ai_disclosure,
+      auto_reply: b.autoReply !== undefined ? Boolean(b.autoReply) : cur.auto_reply,
+      onboarding_delivery_url: b.onboardingDeliveryUrl !== undefined ? sanitizeText(b.onboardingDeliveryUrl, 300) : cur.onboarding_delivery_url,
+      calendar_url: b.calendarUrl !== undefined ? sanitizeText(b.calendarUrl, 300) : cur.calendar_url
+    };
+
+    // Validate Launch Checklist against the MERGED settings so updating sender identity + mode='live' together works
+    if (nextMode === 'live') {
+      const checklist = await evaluateLaunchChecklist(merged);
       if (!checklist.ready) {
         return res.status(412).json({
           error: 'Cannot switch to LIVE mode until all required Launch Checklist items pass.',
@@ -707,8 +901,6 @@ router.put('/settings', requireAuth('admin'), async (req, res, next) => {
       }
     }
 
-    const cur = await getSettingsRow();
-    const nextMode = b.mode === 'live' || b.mode === 'dry_run' ? b.mode : cur.mode;
     const setLiveSince = nextMode === 'live' && !cur.live_since;
 
     const { rows } = await query(
@@ -733,22 +925,22 @@ router.put('/settings', requireAuth('admin'), async (req, res, next) => {
        WHERE id = 1
        RETURNING *`,
       [
-        nextMode,
+        merged.mode,
         setLiveSince,
-        b.companyName !== undefined ? sanitizeText(b.companyName, 160) : cur.company_name,
-        b.senderName !== undefined ? sanitizeText(b.senderName, 120) : cur.sender_name,
-        b.senderEmail !== undefined ? sanitizeText(b.senderEmail, 180).toLowerCase() : cur.sender_email,
-        b.physicalAddress !== undefined ? sanitizeText(b.physicalAddress, 400) : cur.physical_address,
-        b.warmupStart !== undefined ? Math.max(1, Math.min(50, Number(b.warmupStart))) : cur.warmup_start,
-        b.warmupIncrement !== undefined ? Math.max(1, Math.min(25, Number(b.warmupIncrement))) : cur.warmup_increment,
-        b.warmupMaxCap !== undefined ? Math.max(5, Math.min(200, Number(b.warmupMaxCap))) : cur.warmup_max_cap,
-        b.minLeadScore !== undefined ? Math.max(0, Math.min(100, Number(b.minLeadScore))) : cur.min_lead_score,
-        Array.isArray(b.blockedCountries) ? b.blockedCountries.map((c) => String(c).toUpperCase().trim()).filter(Boolean) : cur.blocked_countries,
-        Array.isArray(b.consentRequiredCountries) ? b.consentRequiredCountries.map((c) => String(c).toUpperCase().trim()).filter(Boolean) : cur.consent_required_countries,
-        b.aiDisclosure !== undefined ? Boolean(b.aiDisclosure) : cur.ai_disclosure,
-        b.autoReply !== undefined ? Boolean(b.autoReply) : cur.auto_reply,
-        b.onboardingDeliveryUrl !== undefined ? sanitizeText(b.onboardingDeliveryUrl, 300) : cur.onboarding_delivery_url,
-        b.calendarUrl !== undefined ? sanitizeText(b.calendarUrl, 300) : cur.calendar_url
+        merged.company_name,
+        merged.sender_name,
+        merged.sender_email,
+        merged.physical_address,
+        merged.warmup_start,
+        merged.warmup_increment,
+        merged.warmup_max_cap,
+        merged.min_lead_score,
+        merged.blocked_countries,
+        merged.consent_required_countries,
+        merged.ai_disclosure,
+        merged.auto_reply,
+        merged.onboarding_delivery_url,
+        merged.calendar_url
       ]
     );
     await writeAudit({ actor: req.user.email, action: 'settings.update', entity: 'settings', detail: { mode: nextMode }, ip: getClientIp(req) });

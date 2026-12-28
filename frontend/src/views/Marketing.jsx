@@ -7,6 +7,7 @@ import { Card, Badge, Button, Field, EmptyState } from '../components/ui.jsx';
 export default function Marketing({ notify }) {
   const [seqData, setSeqData] = useState(null);
   const [outreach, setOutreach] = useState([]);
+  const [linkedinTasks, setLinkedinTasks] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [running, setRunning] = useState(false);
 
@@ -16,12 +17,14 @@ export default function Marketing({ notify }) {
 
   const load = useCallback(async () => {
     try {
-      const [s, o] = await Promise.all([
+      const [s, o, li] = await Promise.all([
         apiFetch('/api/sequences'),
-        apiFetch(`/api/outreach${statusFilter ? `?status=${statusFilter}` : ''}`)
+        apiFetch(`/api/outreach${statusFilter ? `?status=${statusFilter}` : ''}`),
+        apiFetch('/api/outreach?status=manual_task&limit=50')
       ]);
       setSeqData(s);
       setOutreach(o.messages || []);
+      setLinkedinTasks((li.messages || []).filter((m) => m.channel === 'linkedin_task' && m.status === 'manual_task'));
     } catch (err) {
       notify(err.message, 'error');
     }
@@ -67,7 +70,6 @@ export default function Marketing({ notify }) {
 
   const warmup = seqData?.warmup || { day: 1, capToday: 10, sentToday: 0, maxCap: 50 };
   const warmupPct = Math.min(100, Math.round((warmup.sentToday / Math.max(1, warmup.capToday)) * 100));
-  const linkedinTasks = outreach.filter((m) => m.channel === 'linkedin_task' && m.status === 'manual_task');
 
   return (
     <div className="stack-3">
@@ -186,7 +188,9 @@ export default function Marketing({ notify }) {
             <option value="">All statuses</option>
             <option value="sent">Sent</option>
             <option value="simulated">Simulated (Dry-Run)</option>
+            <option value="failed">Failed</option>
             <option value="blocked">Blocked</option>
+            <option value="queued">Queued</option>
             <option value="manual_task">LinkedIn Manual</option>
             <option value="done">Done</option>
           </select>

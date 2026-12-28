@@ -1,3 +1,9 @@
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn;
+}
+
 export async function apiFetch(path, { method = 'GET', body, headers = {} } = {}) {
   const opts = {
     method,
@@ -25,6 +31,9 @@ export async function apiFetch(path, { method = 'GET', body, headers = {} } = {}
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
   if (!res.ok) {
+    if (res.status === 401 && unauthorizedHandler && !String(path).startsWith('/api/auth/')) {
+      unauthorizedHandler();
+    }
     const msg = (data && typeof data === 'object' && data.error) || `Request failed (HTTP ${res.status})`;
     const err = new Error(msg);
     err.status = res.status;

@@ -158,8 +158,15 @@ export default function CommandCenter({ onNavigate, onModeSync, notify }) {
             <h3>Workflow Templates You Sell</h3>
             <p className="card-subtitle">Interactive pipeline specs embedded in proposals and live negotiation demos — hover or click any step.</p>
           </div>
-          <Button size="sm" onClick={() => { notify('Workflow specs are included automatically in outbound proposals.'); }}>
-            Included in Pitch
+          <Button
+            size="sm"
+            onClick={() => {
+              const pitch = 'Turnkey Real Estate Automation Suite (One-Time License): (1) 60-Second Portal Lead Router, (2) CRM Deduplication & Pipeline Sync, (3) Multilingual WhatsApp/Email Follow-Up — installed directly in your accounts with zero monthly SaaS lock-in.';
+              navigator.clipboard?.writeText(pitch);
+              notify('Workflow pitch summary copied to clipboard.');
+            }}
+          >
+            Copy Pitch Summary
           </Button>
         </div>
         <WorkflowPreviewGrid />

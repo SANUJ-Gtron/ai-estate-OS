@@ -17,7 +17,12 @@ const DEFAULT_OVERPASS_MIRRORS = [
   { url: 'https://overpass.kumi.systems/api/interpreter', pool: 'private.coffee' }
 ];
 
-const OVERPASS_USER_AGENT = 'RealEstateAcquisitionOS/4.0 (contact: admin@yourdomain.com)';
+function getOverpassUserAgent() {
+  const contact = (process.env.OVERPASS_CONTACT_EMAIL || process.env.SMTP_FROM_EMAIL || '').trim();
+  return contact
+    ? `RealEstateAcquisitionOS/4.0 (contact: ${contact})`
+    : 'RealEstateAcquisitionOS/4.0 (+https://github.com/SANUJ-Gtron/ai-estate-OS)';
+}
 // Server-side query timeout (seconds) embedded in the Overpass QL.
 const OVERPASS_SERVER_TIMEOUT_S = 25;
 // Client timeout MUST exceed the server timeout. If the client gives up first, Overpass keeps
@@ -387,25 +392,42 @@ export async function inspectWebsite(websiteUrl) {
     return { reachable: false, techStack: [], techGaps: ['no_website'], extractedEmail: '', sizeSignal: 'small', bonus: 20 };
   }
   try {
-    const safeUrl = await assertSafePublicUrl(websiteUrl);
-    const host = hostOf(safeUrl);
-    const hostLimiter = websiteHostLimiters.get(host);
+    let currentUrl = await assertSafePublicUrl(websiteUrl);
+    let res = null;
+    let rawHtml = '';
+    const deadline = Date.now() + WEBSITE_TOTAL_BUDGET_MS;
 
-    // Global concurrency cap + per-host spacing, with retries on 429/5xx/timeouts.
-    const { res, body: rawHtml } = await websiteGlobalLimiter.schedule(() => fetchWithRetry(safeUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: { 'User-Agent': WEBSITE_USER_AGENT }
-    }, {
-      retries: WEBSITE_RETRIES,
-      baseDelayMs: 1000,
-      maxDelayMs: 8000,
-      timeoutMs: WEBSITE_TIMEOUT_MS,
-      limiter: hostLimiter,
-      deadline: Date.now() + WEBSITE_TOTAL_BUDGET_MS,
-      maxBodyChars: 120000,
-      label: host
-    }));
+    // Follow up to 3 redirects safely, validating every hop against SSRF rules
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const host = hostOf(currentUrl);
+      const hostLimiter = websiteHostLimiters.get(host);
+      const out = await websiteGlobalLimiter.schedule(() => fetchWithRetry(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': WEBSITE_USER_AGENT }
+      }, {
+        retries: WEBSITE_RETRIES,
+        baseDelayMs: 1000,
+        maxDelayMs: 8000,
+        timeoutMs: WEBSITE_TIMEOUT_MS,
+        limiter: hostLimiter,
+        deadline,
+        maxBodyChars: 120000,
+        label: host
+      }));
+      res = out.res;
+      rawHtml = out.body;
+
+      if (res.status >= 300 && res.status < 400 && hop < 3) {
+        const loc = res.headers.get('location');
+        if (loc) {
+          const nextResolved = new URL(loc, currentUrl).toString();
+          currentUrl = await assertSafePublicUrl(nextResolved);
+          continue;
+        }
+      }
+      break;
+    }
     const html = rawHtml.toLowerCase();
 
     const techStack = [];
@@ -520,7 +542,7 @@ async function fetchOverpassElements(queryText) {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': OVERPASS_USER_AGENT,
+            'User-Agent': getOverpassUserAgent(),
             'Accept': 'application/json'
           },
           body: `data=${encodeURIComponent(queryText)}`
@@ -581,10 +603,15 @@ async function fetchOverpassElements(queryText) {
 export async function discoverFromOsm({ city = 'Mumbai', country = 'IN', limit = 15 }) {
   const safeLimit = Math.min(Math.max(1, Number(limit) || 15), 50);
   const cleanCity = sanitizeText(city, 80).replace(/["\\]/g, '');
-  const countryCode = String(country || 'IN').toUpperCase().slice(0, 2);
+  const countryCode = String(country || 'IN').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'IN';
+  // Scope to ISO3166-1 country + match localized `name` OR English `name:en` (e.g. Dubai/دبي, Munich/München)
   const queryText = `
     [out:json][timeout:${OVERPASS_SERVER_TIMEOUT_S}];
-    area["name"="${cleanCity}"]->.searchArea;
+    area["ISO3166-1"="${countryCode}"][admin_level=2]->.countryArea;
+    (
+      area["name"="${cleanCity}"](area.countryArea);
+      area["name:en"="${cleanCity}"](area.countryArea);
+    )->.searchArea;
     (
       node["office"="estate_agent"](area.searchArea);
       way["office"="estate_agent"](area.searchArea);
@@ -592,9 +619,8 @@ export async function discoverFromOsm({ city = 'Mumbai', country = 'IN', limit =
     out center ${safeLimit};
   `;
 
-  // Cache + single-flight: repeated or concurrent runs for the same city reuse one request
-  // instead of each consuming Overpass quota.
-  const cacheKey = `${cleanCity.toLowerCase()}|${safeLimit}`;
+  // Cache + single-flight keyed by country + city + limit
+  const cacheKey = `${countryCode}|${cleanCity.toLowerCase()}|${safeLimit}`;
   let elements;
   const cached = overpassCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -628,6 +654,136 @@ export async function discoverFromOsm({ city = 'Mumbai', country = 'IN', limit =
 }
 
 // ---------------------------------------------------------------------------
+// Secondary Discovery: Google Places API (New) + CSV Parser
+// ---------------------------------------------------------------------------
+
+export async function discoverFromGooglePlaces({ city = 'Mumbai', country = 'IN', limit = 15 }) {
+  const apiKey = String(process.env.GOOGLE_PLACES_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('GOOGLE_PLACES_API_KEY is not configured');
+  }
+  const safeLimit = Math.min(Math.max(1, Number(limit) || 15), 20);
+  const cleanCity = sanitizeText(city, 80);
+  const countryCode = String(country || 'IN').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'IN';
+
+  const { body } = await fetchWithRetry('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': apiKey,
+      'X-Goog-FieldMask': 'places.displayName,places.websiteUri,places.internationalPhoneNumber,places.nationalPhoneNumber'
+    },
+    body: JSON.stringify({
+      textQuery: `real estate agency in ${cleanCity}`,
+      regionCode: countryCode,
+      pageSize: safeLimit
+    })
+  }, {
+    retries: 2,
+    baseDelayMs: 1000,
+    maxDelayMs: 10000,
+    timeoutMs: 12000,
+    label: 'google-places'
+  });
+
+  const data = JSON.parse(body || '{}');
+  const places = Array.isArray(data.places) ? data.places : [];
+  return places
+    .filter((p) => p?.displayName?.text)
+    .map((p) => ({
+      company: sanitizeText(p.displayName.text, 160),
+      name: '',
+      email: '',
+      phone: sanitizeText(p.internationalPhoneNumber || p.nationalPhoneNumber || '', 60),
+      website: sanitizeText(p.websiteUri || '', 240),
+      city: cleanCity,
+      country: countryCode,
+      source: 'google_places'
+    }));
+}
+
+function splitCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+export function parseLeadsCsv(csvText, { defaultCountry = 'IN', defaultCity = '' } = {}) {
+  const lines = String(csvText || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return [];
+
+  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const idxOf = (...names) => headers.findIndex((h) => names.includes(h));
+  const iCompany = idxOf('company', 'agency', 'business', 'organization', 'brokerage');
+  const iName = idxOf('name', 'contact', 'contactname', 'person');
+  const iEmail = idxOf('email', 'workemail', 'mail');
+  const iPhone = idxOf('phone', 'mobile', 'whatsapp', 'tel');
+  const iWebsite = idxOf('website', 'url', 'domain', 'site');
+  const iCountry = idxOf('country', 'countrycode', 'market');
+  const iCity = idxOf('city', 'location');
+  const iNotes = idxOf('notes', 'note');
+
+  if (iCompany === -1) return [];
+
+  const results = [];
+  for (const line of lines.slice(1, 501)) {
+    const cols = splitCsvLine(line);
+    const company = sanitizeText(cols[iCompany] || '', 160);
+    if (!company) continue;
+    const country = String((iCountry >= 0 && cols[iCountry]) || defaultCountry || 'IN').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2) || 'IN';
+    results.push({
+      company,
+      name: iName >= 0 ? sanitizeText(cols[iName] || '', 120) : '',
+      email: iEmail >= 0 ? sanitizeText(cols[iEmail] || '', 180).toLowerCase() : '',
+      phone: iPhone >= 0 ? sanitizeText(cols[iPhone] || '', 60) : '',
+      website: iWebsite >= 0 ? sanitizeText(cols[iWebsite] || '', 240) : '',
+      country,
+      city: iCity >= 0 ? sanitizeText(cols[iCity] || defaultCity, 80) : sanitizeText(defaultCity, 80),
+      notes: iNotes >= 0 ? sanitizeText(cols[iNotes] || '', 2000) : '',
+      source: 'csv_import'
+    });
+  }
+  return results;
+}
+
+async function runWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+// ---------------------------------------------------------------------------
 // Agent entry point
 // ---------------------------------------------------------------------------
 
@@ -639,8 +795,25 @@ export async function leadHunterAgent({ params = {} }) {
   const requireEmail = Boolean(params.requireEmail);
   const techFilter = params.techFilter || 'any'; // 'any' | 'no_crm' | 'no_chat'
   const enrich = params.enrich !== false;
+  const sourcePref = params.source || 'auto'; // 'auto' | 'google_places' | 'osm'
 
-  const discovered = await discoverFromOsm({ city, country, limit });
+  let discovered = [];
+  let usedSource = 'osm_overpass';
+
+  if (sourcePref === 'google_places' || (sourcePref === 'auto' && process.env.GOOGLE_PLACES_API_KEY)) {
+    try {
+      discovered = await discoverFromGooglePlaces({ city, country, limit });
+      usedSource = 'google_places';
+    } catch (err) {
+      if (sourcePref === 'google_places') throw err;
+      console.warn(`[leadHunter] Google Places failed, falling back to OSM Overpass: ${err.message}`);
+    }
+  }
+  if (discovered.length === 0 && sourcePref !== 'google_places') {
+    discovered = await discoverFromOsm({ city, country, limit });
+    usedSource = 'osm_overpass';
+  }
+
   let inserted = 0;
   let duplicates = 0;
   let filteredOut = 0;
@@ -648,8 +821,8 @@ export async function leadHunterAgent({ params = {} }) {
   let failed = 0;
   const errorSamples = [];
 
-  for (const item of discovered) {
-    // Isolate failures per lead so one bad record (or a transient DB error) does not abort the run.
+  // Process discovered leads with bounded parallelism (matches WEBSITE_MAX_CONCURRENT = 4)
+  await runWithConcurrency(discovered, WEBSITE_MAX_CONCURRENT, async (item) => {
     try {
       let email = item.email;
       let techStack = [];
@@ -674,21 +847,21 @@ export async function leadHunterAgent({ params = {} }) {
 
       if (requireEmail && !email) {
         filteredOut += 1;
-        continue;
+        return;
       }
       if (techFilter === 'no_crm' && techStack.includes('crm')) {
         filteredOut += 1;
-        continue;
+        return;
       }
       if (techFilter === 'no_chat' && techStack.includes('live_chat')) {
         filteredOut += 1;
-        continue;
+        return;
       }
 
       const score = computeLeadScore({ email, phone: item.phone, website: item.website, mxValid, techGaps, sizeSignal });
       if (score < minScore) {
         filteredOut += 1;
-        continue;
+        return;
       }
 
       const optedOut = await isOptedOut({ email, phone: item.phone });
@@ -710,7 +883,7 @@ export async function leadHunterAgent({ params = {} }) {
       if (errorSamples.length < 5) errorSamples.push(message);
       console.error(`[leadHunter] Failed to process lead ${message}`);
     }
-  }
+  });
 
   // If every single lead failed, something systemic is wrong (e.g. database down): surface it.
   if (discovered.length > 0 && failed === discovered.length) {
@@ -718,7 +891,7 @@ export async function leadHunterAgent({ params = {} }) {
   }
 
   return {
-    summary: `Scanned ${discovered.length} agencies in ${city}, ${country}: ${inserted} added, ${duplicates} duplicates, ${filteredOut} filtered${failed ? `, ${failed} failed` : ''}.`,
-    output: { country, city, scanned: discovered.length, inserted, duplicates, filteredOut, enrichedCount, failed, errors: errorSamples }
+    summary: `Scanned ${discovered.length} agencies in ${city}, ${country} via ${usedSource}: ${inserted} added, ${duplicates} duplicates, ${filteredOut} filtered${failed ? `, ${failed} failed` : ''}.`,
+    output: { country, city, source: usedSource, scanned: discovered.length, inserted, duplicates, filteredOut, enrichedCount, failed, errors: errorSamples }
   };
 }

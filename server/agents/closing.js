@@ -33,6 +33,23 @@ export async function initiateAutonomousClosing({ lead, country = 'IN', currency
   const settings = await getSettingsRow();
   const dryRun = settings.mode !== 'live';
 
+  // Prevent duplicate active deals/contracts when a client confirms twice
+  const { rows: existingDeals } = await query(
+    `SELECT * FROM deals
+     WHERE lead_id = $1 AND status IN ('terms_accepted', 'contract_sent', 'closed_won', 'onboarded')
+     ORDER BY created_at DESC LIMIT 1`,
+    [lead.id]
+  );
+  if (existingDeals[0]) {
+    const existing = existingDeals[0];
+    return {
+      ...existing,
+      contractUrl: existing.contract_token ? `${env.APP_BASE_URL}/contract/${existing.contract_token}` : '',
+      paymentLinkUrl: existing.payment_link_url || '',
+      reused: true
+    };
+  }
+
   // Verify amount is still strictly >= configured floor
   const quote = await calculateQuote(country, 0);
   if (Number(amount) < Number(quote.floorPrice)) {
@@ -101,6 +118,28 @@ export async function initiateAutonomousClosing({ lead, country = 'IN', currency
   return { ...deal, contractUrl, paymentLinkUrl: pay.url };
 }
 
+async function deliverOnboarding(deal, settings, dryRun) {
+  const deliveryUrl = settings.onboarding_delivery_url || `${loadEnv().APP_BASE_URL}/onboarding-ready`;
+  if (deal.lead_email) {
+    const emailRes = await sendEmail({
+      to: deal.lead_email,
+      subject: `Welcome! Your Real Estate Automation Suite is Ready — ${deal.company}`,
+      text: `Hi ${deal.lead_name || deal.company},\n\nYour agreement and payment are verified! Your workflow template suite is now unlocked:\n\nDownload & Setup Pack: ${deliveryUrl}\n${settings.calendar_url ? `Optional Kickoff Call: ${settings.calendar_url}\n` : ''}\nWelcome aboard!\n${settings.sender_name}`,
+      fromName: settings.sender_name,
+      fromEmail: settings.sender_email,
+      dryRun
+    });
+    if (emailRes.status === 'failed') {
+      console.warn(`[closing] Onboarding email failed for deal ${deal.id}: ${emailRes.error}`);
+      return { delivered: false, error: emailRes.error };
+    }
+  }
+
+  await query(`UPDATE deals SET status = 'onboarded', onboarded_at = NOW() WHERE id = $1`, [deal.id]);
+  await query(`UPDATE leads SET stage = 'onboarded', updated_at = NOW() WHERE id = $1`, [deal.lead_id]);
+  return { delivered: true };
+}
+
 export async function finalizeDealIfReady(dealId) {
   const settings = await getSettingsRow();
   const dryRun = settings.mode !== 'live';
@@ -118,10 +157,14 @@ export async function finalizeDealIfReady(dealId) {
 
     // Hard gate: BOTH verified signature AND verified gateway payment required
     if (!deal.signed_at || !deal.paid_at) {
-      return { deal, transitioned: false };
+      return { deal, transitioned: false, needsOnboardingRetry: false };
     }
-    if (deal.status === 'closed_won' || deal.status === 'onboarded') {
-      return { deal, transitioned: false };
+    if (deal.status === 'onboarded' || deal.status === 'cancelled') {
+      return { deal, transitioned: false, needsOnboardingRetry: false };
+    }
+    if (deal.status === 'closed_won') {
+      // Retry onboarding delivery if a previous SMTP error left the deal stuck at closed_won
+      return { deal, transitioned: false, needsOnboardingRetry: !deal.onboarded_at };
     }
 
     await client.query(
@@ -132,34 +175,26 @@ export async function finalizeDealIfReady(dealId) {
       `UPDATE leads SET stage = 'closed_won', updated_at = NOW() WHERE id = $1`,
       [deal.lead_id]
     );
-    return { deal, transitioned: true };
+    return { deal, transitioned: true, needsOnboardingRetry: false };
   });
 
-  if (!result || !result.transitioned) return result;
+  if (!result) return null;
+  if (!result.transitioned && !result.needsOnboardingRetry) return result;
 
-  // Increment client milestone for monotonic price escalation
-  const escalation = await recordClosedWonForPricing();
-
-  // Trigger autonomous onboarding delivery immediately
-  const deliveryUrl = settings.onboarding_delivery_url || `${loadEnv().APP_BASE_URL}/onboarding-ready`;
-  if (result.deal.lead_email) {
-    await sendEmail({
-      to: result.deal.lead_email,
-      subject: `Welcome! Your Real Estate Automation Suite is Ready — ${result.deal.company}`,
-      text: `Hi ${result.deal.lead_name || result.deal.company},\n\nYour agreement and payment are verified! Your workflow template suite is now unlocked:\n\nDownload & Setup Pack: ${deliveryUrl}\n${settings.calendar_url ? `Optional Kickoff Call: ${settings.calendar_url}\n` : ''}\nWelcome aboard!\n${settings.sender_name}`,
-      fromName: settings.sender_name,
-      fromEmail: settings.sender_email,
-      dryRun
-    });
+  let escalation = { escalated: false };
+  if (result.transitioned) {
+    // Increment client milestone for monotonic price escalation (only once on closed_won transition)
+    escalation = await recordClosedWonForPricing();
   }
 
-  await query(`UPDATE deals SET status = 'onboarded', onboarded_at = NOW() WHERE id = $1`, [dealId]);
-  await query(`UPDATE leads SET stage = 'onboarded', updated_at = NOW() WHERE id = $1`, [result.deal.lead_id]);
-  await notifyOwnerTelegram(
-    `CLOSED-WON & ONBOARDED: ${result.deal.company} (${result.deal.currency} ${result.deal.amount} / ₹${result.deal.amount_inr}).${escalation.escalated ? ` Price auto-escalated to ₹${escalation.newBaseInr}!` : ''}`
-  );
+  const onboarding = await deliverOnboarding(result.deal, settings, dryRun);
+  if (result.transitioned) {
+    await notifyOwnerTelegram(
+      `CLOSED-WON${onboarding.delivered ? ' & ONBOARDED' : ' (Onboarding email queued for retry)'}: ${result.deal.company} (${result.deal.currency} ${result.deal.amount} / ₹${result.deal.amount_inr}).${escalation.escalated ? ` Price auto-escalated to ₹${escalation.newBaseInr}!` : ''}`
+    );
+  }
 
-  return { dealId, transitioned: true, onboarded: true, escalation };
+  return { dealId, transitioned: result.transitioned, onboarded: onboarding.delivered, escalation };
 }
 
 export async function recordContractAcceptance({ token, signerName, signerEmail, ip, userAgent }) {
@@ -184,11 +219,46 @@ export async function recordContractAcceptance({ token, signerName, signerEmail,
 }
 
 export async function recordVerifiedPayment({ dealId, provider, externalId, currency, amount, verifiedVia, rawPayload }) {
+  const { rows: dealRows } = await query(`SELECT * FROM deals WHERE id = $1`, [dealId]);
+  const deal = dealRows[0];
+  if (!deal) {
+    const err = new Error(`Deal not found: ${dealId}`);
+    err.status = 404;
+    throw err;
+  }
+  if (deal.status === 'cancelled') {
+    const err = new Error(`Deal ${dealId} is cancelled`);
+    err.status = 409;
+    throw err;
+  }
+
+  const paidCurrency = String(currency || '').toUpperCase();
+  const expectedCurrency = String(deal.currency || '').toUpperCase();
+  const paidAmount = Number(amount || 0);
+  const expectedAmount = Number(deal.amount || 0);
+
+  if (paidCurrency !== expectedCurrency || !Number.isFinite(paidAmount) || paidAmount < expectedAmount - 0.01) {
+    await query(
+      `INSERT INTO exceptions (type, severity, lead_id, title, detail)
+       VALUES ('payment_mismatch', 'high', $1, $2, $3::jsonb)`,
+      [
+        deal.lead_id,
+        `Payment mismatch on deal ${dealId} (${provider})`,
+        JSON.stringify({ expectedCurrency, expectedAmount, paidCurrency, paidAmount, externalId, provider })
+      ]
+    ).catch(() => {});
+    const err = new Error(
+      `Payment verification rejected: received ${paidCurrency} ${paidAmount}, expected at least ${expectedCurrency} ${expectedAmount}`
+    );
+    err.status = 400;
+    throw err;
+  }
+
   await query(
     `INSERT INTO payments (deal_id, provider, external_id, currency, amount, verified_via, raw_payload)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
      ON CONFLICT (external_id) DO NOTHING`,
-    [dealId, provider, externalId, currency, amount, verifiedVia, JSON.stringify(rawPayload || {})]
+    [dealId, provider, externalId, paidCurrency, paidAmount, verifiedVia, JSON.stringify(rawPayload || {})]
   );
   await query(
     `UPDATE deals SET paid_at = COALESCE(paid_at, NOW()), payment_provider = $2 WHERE id = $1`,
@@ -198,17 +268,21 @@ export async function recordVerifiedPayment({ dealId, provider, externalId, curr
 }
 
 export async function closingAgent() {
-  // Check any deals that have both signed_at & paid_at not yet finalized
+  // Check both pending closes AND closed_won deals whose onboarding email needs retry
   const { rows } = await query(
-    `SELECT id FROM deals WHERE signed_at IS NOT NULL AND paid_at IS NOT NULL AND status IN ('terms_accepted', 'contract_sent')`
+    `SELECT id FROM deals
+     WHERE (signed_at IS NOT NULL AND paid_at IS NOT NULL AND status IN ('terms_accepted', 'contract_sent'))
+        OR (status = 'closed_won' AND onboarded_at IS NULL)`
   );
   let finalized = 0;
+  let onboarded = 0;
   for (const row of rows) {
     const r = await finalizeDealIfReady(row.id);
     if (r?.transitioned) finalized += 1;
+    if (r?.onboarded) onboarded += 1;
   }
   return {
-    summary: `Checked pending closes; finalized and onboarded ${finalized} verified deals.`,
-    output: { checked: rows.length, finalized }
+    summary: `Checked pending closes; finalized ${finalized} deals and completed onboarding for ${onboarded}.`,
+    output: { checked: rows.length, finalized, onboarded }
   };
 }

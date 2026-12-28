@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ai-estate-os
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run migrate && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BUDGET_CAP_INR
+        value: "1000"
+      - key: OVERPASS_TOTAL_BUDGET_MS
+        value: "45000"
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CRON_SECRET
+        generateValue: true
+      - key: UNSUBSCRIBE_SECRET
+        generateValue: true

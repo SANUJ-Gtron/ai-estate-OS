@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, memo } from 'react';
 import { RefreshCw, Columns3, Globe, Mail, Phone } from 'lucide-react';
 import { apiFetch } from '../api.js';
-import { Card, Badge, Button, Modal, Field, EmptyState } from '../components/ui.jsx';
+import { Card, Badge, Button, Modal, Field, Toggle, EmptyState } from '../components/ui.jsx';
 
 const ALL_STAGES = [
   'discovered', 'enriched', 'enrolled', 'contacted', 'replied',
@@ -23,6 +23,7 @@ const LeadCard = memo(function LeadCard({ lead, onSelect }) {
           <Badge key={g} tone="warn">{g.replace(/_/g, ' ')}</Badge>
         ))}
         {lead.email && <Badge>email</Badge>}
+        {lead.consentWhatsapp && <Badge tone="accent">WA opt-in</Badge>}
       </div>
     </button>
   );
@@ -33,6 +34,7 @@ export default function Pipeline({ notify }) {
   const [selected, setSelected] = useState(null);
   const [editStage, setEditStage] = useState('');
   const [editNotes, setEditNotes] = useState('');
+  const [editConsentWa, setEditConsentWa] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
@@ -50,6 +52,7 @@ export default function Pipeline({ notify }) {
     setSelected(lead);
     setEditStage(lead.stage);
     setEditNotes(lead.notes || '');
+    setEditConsentWa(Boolean(lead.consentWhatsapp));
   }, []);
 
   async function saveLead(e) {
@@ -59,7 +62,7 @@ export default function Pipeline({ notify }) {
     try {
       await apiFetch(`/api/leads/${selected.id}`, {
         method: 'PATCH',
-        body: { stage: editStage, notes: editNotes }
+        body: { stage: editStage, notes: editNotes, consentWhatsapp: editConsentWa }
       });
       notify('Lead updated.');
       setSelected(null);
@@ -125,6 +128,10 @@ export default function Pipeline({ notify }) {
                 {ALL_STAGES.map((st) => <option key={st} value={st}>{st}</option>)}
               </select>
             </Field>
+            <label className="row" style={{ gap: 8, fontSize: 'var(--t-xs)' }}>
+              <Toggle checked={editConsentWa} onChange={setEditConsentWa} label="WhatsApp Opt-In Consent" />
+              <span>Explicit WhatsApp Opt-In Recorded (Meta Policy)</span>
+            </label>
             <Field label="Operator Notes">
               <textarea className="textarea" value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
             </Field>

@@ -164,7 +164,9 @@ export default function Conversations({ notify }) {
                 {detail.messages.map((m) => (
                   <div key={m.id} className={`msg-bubble ${m.direction}`}>
                     <div className="row-between" style={{ marginBottom: 4, gap: 12 }}>
-                      <Badge>{m.direction === 'in' ? 'Prospect' : 'AI Agent'}</Badge>
+                      <Badge tone={m.intent === 'manual_override' ? 'warn' : undefined}>
+                        {m.direction === 'in' ? 'Prospect' : m.intent === 'manual_override' ? 'Operator (Manual)' : 'AI Agent'}
+                      </Badge>
                       <span className="card-subtitle">{m.language.toUpperCase()} · {m.intent} · {relativeTime(m.createdAt)}</span>
                     </div>
                     <div>{m.body}</div>

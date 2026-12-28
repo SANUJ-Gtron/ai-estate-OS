@@ -4,6 +4,8 @@ on:
   schedule:
     # Runs every hour (free on GitHub Actions)
     - cron: '15 * * * *'
+    # Daily autonomous lead discovery (08:30 UTC)
+    - cron: '30 8 * * *'
   workflow_dispatch:
     inputs:
       job:
@@ -15,17 +17,19 @@ jobs:
   run-agents:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Acquisition OS Cron Endpoint
+      - name: Wake Render Instance & Trigger Acquisition OS Cron Endpoint
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          JOB_NAME: ${{ github.event.inputs.job || 'tick' }}
+          JOB_NAME: ${{ github.event.inputs.job || (github.event.schedule == '30 8 * * *' && 'discover' || 'tick') }}
         run: |
           if [ -z "$APP_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
             echo "Set APP_BASE_URL and CRON_SECRET in GitHub Repository Secrets first."
             exit 1
           fi
-          curl --fail-with-body -sS -X POST \
+          # Warm up Render free-tier instance before triggering cron endpoint
+          curl -fsS --max-time 60 "${APP_BASE_URL%/}/api/health" >/dev/null || true
+          curl --fail-with-body --max-time 120 -sS -X POST \
             -H "Authorization: Bearer ${CRON_SECRET}" \
             -H "Content-Type: application/json" \
             -d '{}' \
