@@ -113,7 +113,8 @@ export async function discoverFromOsm({ city = 'Mumbai', country = 'IN', limit =
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'RealEstateAcquisitionOS/4.0 (free-discovery)'
+          'User-Agent': 'RealEstateAcquisitionOS/4.0 (contact: admin@yourdomain.com)',
+          'Accept': 'application/json'
         },
         body: `data=${encodeURIComponent(queryText)}`,
         signal: AbortSignal.timeout(18000)
