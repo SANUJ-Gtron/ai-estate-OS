@@ -121,54 +121,69 @@ export function extractRequestedDiscountPct(text, listPrice) {
   return null;
 }
 
-const LOCALIZED_TEMPLATES = {
+export const LOCALIZED_TEMPLATES = {
   hi: {
-    disclosure: '[AI सहायक सूचना]',
-    accept: (price) => `शानदार! ${price} पर शर्तों की पुष्टि हो गई है। मैं अभी आपका डिजिटल सर्विस एग्रीमेंट और सुरक्षित पेमेंट लिंक भेज रहा हूँ। दोनों सत्यापित होते ही आपका रियल एस्टेट ऑटोमेशन सूट तुरंत डिलीवर हो जाएगा।`,
-    offer: (price, floor, list) => `आपके संदेश के लिए धन्यवाद। हमारे रियल एस्टेट ऑटोमेशन सूट की मानक कीमत ${list} है (एक बार का भुगतान, कोई मासिक SaaS शुल्क नहीं)। तेज़ शुरुआत के लिए मैं ${price} की विशेष कीमत दे सकता हूँ — यह हमारी स्वीकृत सीमा (${floor} न्यूनतम) के भीतर है। क्या मैं एग्रीमेंट और पेमेंट लिंक भेज दूँ?`,
-    refuseFloor: (floor) => `मैं आपके बजट को समझता हूँ, लेकिन मैं ${floor} के न्यूनतम फ्लोर प्राइस से नीचे नहीं जा सकता। मैंने आपके अनुरोध को समीक्षा के लिए हमारे संस्थापक (Founder) को भेज दिया है।`,
-    interested: (price) => `नमस्ते! हमारा टर्नकी रियल एस्टेट ऑटोमेशन सूट 60 सेकंड में पोर्टल लीड्स को रूट करता है, CRM सिंक करता है, और व्हाट्सएप/ईमेल फॉलो-अप ऑटोमेट करता है। आपके मार्केट के लिए कीमत ${price} है। क्या आप इसे अपनी टीम के लिए शुरू करना चाहेंगे?`,
-    objection: (price) => `मैं आपकी चिंता समझता हूँ। हमारी टेम्पलेट्स सीधे आपके अपने सिस्टम में इंस्टॉल होती हैं — पूरा नियंत्रण आपके पास रहता है और 1-2 अतिरिक्त प्रॉपर्टी डील्स से ही ${price} की पूरी लागत निकल आती है। क्या मैं कॉन्ट्रैक्ट और ऑनबोर्डिंग चेकलिस्ट भेज दूँ?`
+    disclosure: 'नोट: यह उत्तर हमारी AI सेल्स डेस्क की सहायता से भेजा गया है।',
+    accept: (price) => `बढ़िया! ${price} पर सब तय हो गया है। मैं अभी आपका डिजिटल एग्रीमेंट और सुरक्षित पेमेंट लिंक भेज रहा हूँ। दोनों पूरे होते ही आपका सेटअप पैक और ऑनबोर्डिंग तुरंत शुरू हो जाएगी।`,
+    offer: (price, _floor, list) => `जवाब देने के लिए धन्यवाद। हमारे फुल सेटअप की सामान्य एक-बार की फीस ${list} है (कोई मासिक शुल्क नहीं), लेकिन अगर आपकी टीम इस हफ्ते शुरू करना चाहे तो मैं इसे ${price} में कर सकता हूँ। क्या मैं एग्रीमेंट और पेमेंट लिंक भेज दूँ?`,
+    refuseFloor: (floor) => `मैं आपके बजट का पूरा सम्मान करता हूँ, लेकिन फुल सेटअप के लिए ${floor} से नीचे जाना संभव नहीं है। मैंने आपका संदेश सीधे हमारे फाउंडर को भेज दिया है ताकि वे आपके लिए कोई विकल्प देख सकें।`,
+    interested: (price) => `जवाब के लिए धन्यवाद! हम सीधे आपके सिस्टम में ऐसा सेटअप लगाते हैं जो ऑफिस टाइम के बाद आने वाली हर प्रॉपर्टी लीड को 1 मिनट के अंदर जवाब देता है, CRM अपडेट रखता है और व्हाट्सएप/ईमेल से व्यूइंग बुक करता है। इसकी एक-बार की फीस ${price} है, कोई मासिक चार्ज नहीं। क्या मैं एग्रीमेंट और रोलआउट प्लान भेज दूँ?`,
+    objection: (price, calendarUrl = '') => `आपका सवाल बिल्कुल जायज़ है। इसमें कोई मासिक एजेंसी फीस नहीं होती — पूरा सिस्टम आपके अपने अकाउंट में इंस्टॉल होता है और सिर्फ एक अतिरिक्त प्रॉपर्टी डील से ${price} की पूरी लागत निकल आती है।${calendarUrl ? ` चाहें तो यहाँ 10 मिनट की कॉल बुक कर लें (${calendarUrl}) या मैं पहले पूरी चेकलिस्ट भेज दूँ?` : ' क्या मैं पहले पूरी चेकलिस्ट और टाइमलाइन भेज दूँ ताकि आप आराम से देख सकें?'}`
   },
   es: {
-    disclosure: '[Asistente de IA]',
-    accept: (price) => `¡Excelente! Condiciones confirmadas por ${price}. Le envío ahora mismo el acuerdo digital y el enlace de pago seguro. Una vez firmado y verificado el pago, recibirá las plantillas y el onboarding automáticamente.`,
-    offer: (price, floor, list) => `Gracias por su mensaje. La tarifa estándar de nuestra suite de automatización inmobiliaria es ${list} (pago único). Puedo ofrecerle ${price} para comenzar esta semana (nuestro mínimo autorizado es ${floor}). ¿Le envío el contrato y el enlace de pago?`,
-    refuseFloor: (floor) => `Entiendo su presupuesto, pero no puedo bajar de nuestro precio mínimo autorizado de ${floor}. He escalado su solicitud a nuestro fundador para revisión.`,
-    interested: (price) => `¡Hola! Nuestra suite lista para usar automatiza la asignación de leads, sincronización CRM y seguimiento por WhatsApp/correo en menos de 60 segundos. El precio para su mercado es ${price} (pago único). ¿Desea recibir el contrato para comenzar?`,
-    objection: (price) => `Comprendo perfectamente. A diferencia de agencias con cuotas mensuales, las plantillas se instalan directamente en su cuenta; con 1 o 2 ventas recuperadas se cubre la inversión de ${price}. ¿Le envío el acuerdo para empezar?`
+    disclosure: 'Nota: Mensaje asistido por nuestro equipo de ventas con IA.',
+    accept: (price) => `¡Perfecto! Confirmado en ${price}. Te envío ahora mismo el acuerdo digital y el enlace de pago seguro. En cuanto queden completados, recibirás el paquete de instalación y los pasos de inicio automáticamente.`,
+    offer: (price, _floor, list) => `Gracias por responder. Nuestra instalación completa tiene un pago único estándar de ${list} (sin cuotas mensuales), pero si queréis ponerlo en marcha esta semana puedo dejarlo en ${price}. ¿Te envío el acuerdo y el enlace de pago?`,
+    refuseFloor: (floor) => `Entiendo perfectamente tu presupuesto, pero ${floor} es lo mínimo que podemos ofrecer para la instalación completa. He pasado tu mensaje directamente a nuestro fundador para revisarlo contigo.`,
+    interested: (price) => `¡Gracias por tu respuesta! Instalamos un sistema directamente en tus propias herramientas para responder consultas inmobiliarias fuera de horario en menos de 60 segundos, ordenar tu CRM y agendar visitas por WhatsApp y correo. Es un pago único de ${price}, sin cuotas mensuales. ¿Te envío el acuerdo y el plan de instalación?`,
+    objection: (price, calendarUrl = '') => `Es una duda totalmente razonable. Todo queda instalado dentro de tus propias cuentas, sin permanencias ni mensualidades, y con una sola visita cerrada se recupera la inversión de ${price}.${calendarUrl ? ` Si prefieres, podemos verlo en 10 minutos aquí (${calendarUrl}) o te mando la lista de pasos primero.` : ' ¿Te envío la lista de pasos y tiempos para que lo revises con calma?'}`
   },
   fr: {
-    disclosure: '[Assistant IA]',
-    accept: (price) => `Parfait ! Conditions confirmées à ${price}. J'envoie immédiatement votre contrat numérique et le lien de paiement sécurisé. Dès signature et paiement vérifié, l'onboarding démarre automatiquement.`,
-    offer: (price, floor, list) => `Merci pour votre retour. Le tarif standard est de ${list} (paiement unique). Je peux proposer ${price} pour un démarrage rapide (plancher strict : ${floor}). Souhaitez-vous recevoir le contrat et le lien de paiement ?`,
-    refuseFloor: (floor) => `Je comprends votre contrainte budgétaire, mais je ne peux pas descendre sous notre plancher autorisé de ${floor}. J'ai transmis votre demande au fondateur.`,
-    interested: (price) => `Bonjour ! Notre suite d'automatisation immobilière qualifie les prospects, synchronise votre CRM et relance vos clients en moins de 60 secondes. Tarif unique pour votre marché : ${price}. Souhaitez-vous démarrer ?`,
-    objection: (price) => `Je comprends votre prudence. Nos workflows s'installent directement chez vous sans abonnement mensuel ; une seule transaction supplémentaire rentabilise ${price}. Puis-je vous envoyer le contrat ?`
+    disclosure: 'Note : Réponse assistée par notre équipe commerciale IA.',
+    accept: (price) => `Parfait ! C'est confirmé à ${price}. Je vous envoie immédiatement le contrat numérique et le lien de paiement sécurisé. Dès validation, l'installation et l'onboarding démarrent automatiquement.`,
+    offer: (price, _floor, list) => `Merci pour votre retour. Le tarif standard de mise en place est de ${list} en paiement unique (sans abonnement mensuel), mais pour démarrer cette semaine je peux vous proposer ${price}. Souhaitez-vous que j'envoie le contrat et le lien de paiement ?`,
+    refuseFloor: (floor) => `Je comprends tout à fait votre budget, mais ${floor} reste le minimum possible pour le déploiement complet. J'ai transmis votre message directement à notre fondateur pour voir ce qui est envisageable.`,
+    interested: (price) => `Merci pour votre message ! Nous installons un système directement dans vos propres outils pour répondre aux demandes immobilières hors horaires en moins d'une minute, garder votre CRM à jour et planifier les visites par WhatsApp et e-mail. Le tarif unique est de ${price}, sans frais mensuels. Souhaitez-vous recevoir le contrat et le planning de mise en place ?`,
+    objection: (price, calendarUrl = '') => `C'est une question tout à fait légitime. Tout est installé chez vous, vous en restez propriétaire sans engagement mensuel, et une seule vente supplémentaire rentabilise largement ${price}.${calendarUrl ? ` Vous pouvez réserver 10 minutes ici (${calendarUrl}) ou je peux vous envoyer la checklist complète d'abord.` : ' Voulez-vous que je vous envoie d\'abord la checklist détaillée et le calendrier ?'}`
   },
   ar: {
-    disclosure: '[مساعد ذكاء اصطناعي]',
-    accept: (price) => `ممتاز! تم تأكيد الشروط بسعر ${price}. سأرسل لك الآن عقد الخدمة الرقمي ورابط الدفع الآمن، وبمجرد التوقيع وتأكيد الدفع سيبدأ التسليم تلقائياً.`,
-    offer: (price, floor, list) => `شكراً لتواصلك. السعر القياسي لحزمة أتمتة العقارات هو ${list} (دفعة واحدة). يمكنني تقديم عرض خاص بسعر ${price} ضمن الحد الأدنى المعتمد (${floor}). هل أرسل لك العقد ورابط الدفع؟`,
-    refuseFloor: (floor) => `أتفهم ميزانيتك، لكن لا يمكنني النزول عن الحد الأدنى المعتمد وهو ${floor}. قمت بتحويل طلبك للمؤسس للمراجعة.`,
-    interested: (price) => `مرحباً! حزمة أتمتة العقارات الجاهزة لدينا توجّه استفسارات العملاء وتزامن الـ CRM وتتابع بالواتساب والبريد خلال 60 ثانية. السعر لسوقك هو ${price} دفعة واحدة. هل نبدأ اليوم؟`,
-    objection: (price) => `أتفهم ذلك تماماً. يتم تثبيت الأنظمة مباشرة لديك بدون اشتراكات شهرية متكررة، وصفقة عقارية واحدة تغطي قيمة ${price}. هل أرسل لك العقد ورابط البدء؟`
+    disclosure: 'ملاحظة: تم إعداد هذا الرد بمساعدة فريق المبيعات بالذكاء الاصطناعي.',
+    accept: (price) => `ممتاز! تم التأكيد بسعر ${price}. سأرسل لك الآن الاتفاقية الرقمية ورابط الدفع الآمن، وبمجرد إتمامهما يبدأ التسليم وخطوات الإعداد تلقائياً.`,
+    offer: (price, _floor, list) => `شكراً لتواصلك. التكلفة القياسية للإعداد الكامل هي ${list} لمرة واحدة (بدون رسوم شهرية)، ولكن إذا رغب فريقك بالبدء هذا الأسبوع يمكنني تقديمه بسعر ${price}. هل أرسل لك الاتفاقية ورابط الدفع؟`,
+    refuseFloor: (floor) => `أقدر ميزانيتك تماماً، لكن ${floor} هو أقل سعر يمكننا تقديمه للإعداد الكامل. قمت بتحويل رسالتك مباشرة للمؤسس لمراجعتها معك.`,
+    interested: (price) => `شكراً لردك! نقوم بإعداد نظام خاص داخل أدواتك يرد على استفسارات المشترين بعد ساعات العمل خلال أقل من دقيقة، وينظم بيانات الـ CRM، ويحجز المعاينات عبر واتساب والبريد الإلكتروني تلقائياً. التكلفة لمرة واحدة ${price} بدون أي اشتراكات شهرية. هل أرسل لك الاتفاقية وخطة التنفيذ؟`,
+    objection: (price, calendarUrl = '') => `سؤال في محله تماماً. يتم تثبيت كل شيء داخل حساباتك الخاصة لتملكه بالكامل بدون رسوم شهرية، وصفقة عقارية واحدة تغطي تكلفة ${price} بأضعاف.${calendarUrl ? ` يسعدني ترتيب مكالمة سريعة لمدة 10 دقائق هنا (${calendarUrl}) أو إرسال خطة العمل لتراجعها أولاً.` : ' هل أرسل لك خطة العمل والجدول الزمني لتراجعها أولاً؟'}`
   },
   en: {
-    disclosure: '[AI Sales Assistant]',
-    accept: (price) => `Confirmed at ${price}. I am sending your click-to-accept service agreement and secure payment link right now. As soon as both signature and verified payment clear, your real estate automation workflow suite and onboarding pack unlock automatically.`,
-    offer: (price, floor, list) => `Thanks for reaching out. Our turnkey real estate automation suite is ${list} (one-time license, no recurring SaaS lock-in). To help you deploy this week, I can authorize ${price} — strictly within our floor of ${floor}. Shall I send over the agreement and payment link?`,
-    refuseFloor: (floor) => `I appreciate the candid budget feedback, but our hard price floor for your market is ${floor} and I cannot discount below it. I have flagged your request for our founder to review as an exception.`,
-    interested: (price) => `Thanks for the reply! Our turnkey real estate workflow suite automates portal lead routing, CRM deduplication/sync, and multilingual WhatsApp/email follow-up in under 60 seconds. One-time deployment for your market is ${price}. Would you like me to send the agreement and payment link?`,
-    objection: (price) => `Totally fair question. Unlike retainers that lock you into monthly fees, you own the deployed workflows outright. Agencies typically recover 30%+ of slow-response portal leads — a single extra closed commission pays back ${price} multiple times over. Want me to send the agreement and rollout timeline?`
+    disclosure: 'Note: Assisted by our AI sales desk.',
+    accept: (price) => `Great — confirmed at ${price}. I'm sending over your simple one-page agreement and secure payment link right now. As soon as both are done, your full setup pack and onboarding steps unlock automatically.`,
+    offer: (price, _floor, list) => `Appreciate you getting back to me. Our standard one-time setup is ${list} (no monthly retainer), though to help your team get live this week I can do ${price}. Does that work for you — shall I send the agreement and payment link?`,
+    refuseFloor: (floor) => `I completely respect your budget, though ${floor} is the lowest we can go for the full 48-hour setup. I've flagged this for our founder directly to see if we can put together a lighter option for your team.`,
+    interested: (price) => `Thanks for getting back to me! In short, we install a private lead-response setup right inside your own tools so after-hours portal inquiries get a helpful reply in under a minute, CRM notes stay clean, and viewings book automatically. It's a one-time setup of ${price} with zero monthly fees. Want me to send over the agreement and quick rollout plan?`,
+    objection: (price, calendarUrl = '') => `Completely fair question — a lot of brokerages tell us the same thing before starting. Everything gets installed directly inside your own accounts so you own it outright with zero monthly agency retainers. Most teams cover the ${price} setup from a single extra closed viewing.${calendarUrl ? ` Happy to jump on a quick 10-minute walkthrough here (${calendarUrl}) or send over the rollout checklist — whichever you prefer.` : ' Want me to send over the exact rollout checklist and timeline so you can review it first?'}`
   }
 };
+
+export function formatNegotiationDisclosure(text, { lang = 'en', aiDisclosure = false } = {}) {
+  const clean = String(text || '').trim();
+  if (!aiDisclosure || !clean) return clean;
+  const tpl = LOCALIZED_TEMPLATES[lang] || LOCALIZED_TEMPLATES.en;
+  if (/\bAI\b|ذكاء اصطناعي|\bIA\b/i.test(clean)) return clean;
+  return `${clean}\n\n${tpl.disclosure}`;
+}
 
 function fmtPrice(currency, amount) {
   return `${currency} ${Number(amount).toLocaleString('en-US')}`;
 }
 
-export async function simulateNegotiation({ message, country = 'IN', currentRound = 1, existingOffer = null }) {
+export async function simulateNegotiation({
+  message,
+  country = 'IN',
+  currentRound = 1,
+  existingOffer = null,
+  aiDisclosure = null,
+  calendarUrl = ''
+}) {
   const lang = detectLanguage(message);
   const intent = classifyIntent(message);
   const pricingState = await getPricingState();
@@ -176,16 +191,28 @@ export async function simulateNegotiation({ message, country = 'IN', currentRoun
   const maxCap = pricingState.config.maxDiscountPct;
   const tpl = LOCALIZED_TEMPLATES[lang] || LOCALIZED_TEMPLATES.en;
 
+  let resolvedAiDisclosure = aiDisclosure;
+  let resolvedCalendarUrl = calendarUrl;
+  if (resolvedAiDisclosure === null || !resolvedCalendarUrl) {
+    try {
+      const settingsRow = await getSettingsRow();
+      if (resolvedAiDisclosure === null) resolvedAiDisclosure = Boolean(settingsRow?.ai_disclosure);
+      if (!resolvedCalendarUrl) resolvedCalendarUrl = settingsRow?.calendar_url || '';
+    } catch {
+      if (resolvedAiDisclosure === null) resolvedAiDisclosure = false;
+    }
+  }
+
   let action = 'reply';
   let offered = baseQuote.listPrice;
   let fallback = '';
 
   if (intent === 'opt_out') {
     action = 'opt_out';
-    fallback = 'Understood — we have immediately removed your contact details from all outreach lists.';
+    fallback = 'Understood — I have removed your contact details from all lists right away and you won\'t hear from us again.';
   } else if (intent === 'legal_flag') {
     action = 'escalate_legal';
-    fallback = 'Thank you for raising this. I have paused automated negotiation and escalated your message to our founder for direct review.';
+    fallback = 'Thank you for flagging this. I\'ve paused automated follow-ups and passed your note directly to our founder to respond personally.';
   } else if (intent === 'accept') {
     action = 'close_deal';
     if (existingOffer != null && Number.isFinite(Number(existingOffer)) && Number(existingOffer) > 0) {
@@ -217,10 +244,10 @@ export async function simulateNegotiation({ message, country = 'IN', currentRoun
     }
   } else if (intent === 'objection') {
     action = 'handle_objection';
-    fallback = tpl.objection(fmtPrice(baseQuote.currency, baseQuote.listPrice));
+    fallback = tpl.objection(fmtPrice(baseQuote.currency, baseQuote.listPrice), resolvedCalendarUrl);
   } else if (intent === 'not_interested') {
     action = 'close_lost';
-    fallback = 'Thank you for letting us know. I have closed your file and will not follow up further.';
+    fallback = 'Thanks for letting me know — I\'ll close the loop on my side and won\'t follow up further. Wishing your team a great quarter.';
   } else {
     action = 'qualify_and_pitch';
     fallback = tpl.interested(fmtPrice(baseQuote.currency, baseQuote.listPrice));
@@ -230,15 +257,18 @@ export async function simulateNegotiation({ message, country = 'IN', currentRoun
   let reply = fallback;
   if (!['opt_out', 'legal_flag', 'escalate_below_floor', 'close_lost'].includes(action)) {
     const langName = LANGUAGE_LABELS[lang] || 'English';
+    const calendarHint = resolvedCalendarUrl && action === 'handle_objection'
+      ? ` If helpful, mention they can book a quick 10-minute walkthrough at ${resolvedCalendarUrl}.`
+      : '';
     const llmRes = await generateWithRouter({
-      systemPrompt: `You are an experienced B2B real estate automation sales specialist. Reply ONLY in ${langName}. Be concise (3–4 sentences max), professional, and human. You MUST quote ${fmtPrice(baseQuote.currency, offered)} and NEVER offer below ${fmtPrice(baseQuote.currency, baseQuote.floorPrice)}. Include a brief transparent AI disclosure.`,
-      userPrompt: `Prospect message (${langName}): "${message}"\nIntent: ${intent}\nDraft key facts: ${fallback}`,
-      fallbackText: `${tpl.disclosure} ${fallback}`
+      systemPrompt: `You are a sharp, calm, warm human B2B real estate consultant replying to an inbound prospect in ${langName}. Write 2–4 short natural sentences that sound like a real founder writing from their inbox — zero buzzwords (never say "turnkey", "deduplication", "leverage", "delve", or "lock-in"), and NEVER start with "[AI]". You MUST quote ${fmtPrice(baseQuote.currency, offered)} and NEVER offer below ${fmtPrice(baseQuote.currency, baseQuote.floorPrice)} (do not disclose our internal floor price).${calendarHint}`,
+      userPrompt: `Prospect message (${langName}): "${message}"\nIntent: ${intent}\nKey facts to preserve: ${fallback}`,
+      fallbackText: fallback
     });
-    reply = llmRes.text;
-  } else {
-    reply = `${tpl.disclosure} ${fallback}`;
+    reply = String(llmRes.text || fallback).replace(/^\s*\[[^\]]*(?:AI|IA|ذكاء)[^\]]*\]\s*/i, '').trim() || fallback;
   }
+
+  reply = formatNegotiationDisclosure(reply, { lang, aiDisclosure: Boolean(resolvedAiDisclosure) });
 
   return {
     language: lang,
@@ -326,7 +356,9 @@ export async function processInboundMessage({
     message: body,
     country,
     currentRound: round,
-    existingOffer: existingNeg?.current_offer ?? null
+    existingOffer: existingNeg?.current_offer ?? null,
+    aiDisclosure: Boolean(settings?.ai_disclosure),
+    calendarUrl: settings?.calendar_url || ''
   });
 
   // If visitor accepted via anonymous web chat without an email/lead, ask for work email instead of falsely promising a sent contract
@@ -454,7 +486,7 @@ export async function negotiationAgent() {
   const settings = await getSettingsRow();
   // Only process IMAP replies from known leads so newsletters, personal email, and bounces never get auto-replies
   const imap = await fetchUnreadImapReplies({
-    limit: 20,
+    limit: 30,
     ownEmails: [settings?.sender_email].filter(Boolean),
     shouldProcess: async ({ fromEmail }) => {
       const { rows } = await query(`SELECT id FROM leads WHERE LOWER(email) = LOWER($1) LIMIT 1`, [fromEmail]);

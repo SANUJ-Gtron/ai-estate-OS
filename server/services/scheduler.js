@@ -1,8 +1,8 @@
 import { query } from '../db/pool.js';
 import { runAgent } from '../agents/runner.js';
 
-const DEFAULT_TICK_INTERVAL_MS = 20 * 60 * 1000; // Every 20 minutes
-const DEFAULT_DISCOVER_INTERVAL_MS = 3 * 60 * 60 * 1000; // Every 3 hours
+const DEFAULT_TICK_INTERVAL_MS = 15 * 60 * 1000; // Every 15 minutes
+const DEFAULT_DISCOVER_INTERVAL_MS = 2 * 60 * 60 * 1000; // Every 2 hours
 const DEFAULT_BOOT_DELAY_MS = 30 * 1000; // 30 seconds after server starts
 
 async function defaultShouldRunDiscover(discoverIntervalMs) {

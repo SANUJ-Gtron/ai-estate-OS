@@ -381,38 +381,38 @@ INSERT INTO sequences (name, channel, steps) VALUES (
       "step": 1,
       "delayDays": 0,
       "subjectVariants": [
-        "Quick automation audit for {{company}}",
-        "{{company}} — 24/7 lead response without extra headcount",
-        "Noticed a lead-capture gap on {{company}} website"
+        "Quick question about {{company}}",
+        "After-hours buyer inquiries at {{company}}",
+        "Noticed something on {{company}}\u0027s site"
       ],
-      "body": "Hi {{name}},\n\nI reviewed {{company}} in {{city}} and noticed {{gap_summary}}.\n\nWe deploy ready-made real estate automation suites (instant portal lead routing, CRM sync, and multilingual WhatsApp/email follow-up) that respond to buyer & seller inquiries in under 60 seconds.\n\nHappy to share a 3-minute walkthrough tailored to {{company}} — would you like to see the workflow?\n\nBest,\n{{sender_name}}\n{{company_name}}"
+      "body": "Hi {{first_name}},\n\n{{human_observation}}\n\nIn {{city}}, most buyers message 3 or 4 agencies at once and end up viewing with whoever replies in the first couple of minutes.\n\nI build a simple, one-time setup inside a brokerage\u0027s own tools that replies to portal inquiries in under a minute, keeps CRM notes tidy, and books viewings automatically — no monthly retainers.\n\nWorth sending a 90-second example of how it would look for {{company}}?\n\nBest,\n{{sender_name}}"
     },
     {
       "step": 2,
-      "delayDays": 3,
+      "delayDays": 2,
       "subjectVariants": [
-        "Re: Quick automation audit for {{company}}",
-        "How agencies recover 35% of missed property leads"
+        "Re: Quick question about {{company}}",
+        "One extra viewing in {{city}}"
       ],
-      "body": "Hi {{name}},\n\nFollowing up briefly. Most brokerages lose 30–40% of portal inquiries simply because replies take over 15 minutes.\n\nOur turnkey workflow templates install directly into your stack in 48 hours for a one-time fee (starting around {{local_price}}), with zero recurring SaaS lock-in.\n\nWant me to send over the architecture diagram?\n\nBest,\n{{sender_name}}"
+      "body": "Hi {{first_name}},\n\nWanted to bump this up in case it got buried between viewings.\n\nMost brokerages I speak with find that even 2 or 3 warm portal inquiries a week slip through after 6pm. In {{city}}, just one recovered commission covers the entire one-time setup ({{local_price}}) many times over.\n\nHappy to share a short breakdown tailored to {{company}} if you\u0027re open to a look.\n\nBest,\n{{sender_name}}"
     },
     {
       "step": 3,
-      "delayDays": 7,
+      "delayDays": 5,
       "subjectVariants": [
-        "3-step workflow preview for {{company}}",
-        "Turning {{city}} inquiries into booked viewings automatically"
+        "How the 48-hour setup works for {{company}}",
+        "Quick outline for {{company}}"
       ],
-      "body": "Hi {{name}},\n\nHere is what we automate out of the box for real estate teams:\n1. Instant portal inquiry intake + lead scoring\n2. Automated CRM deduplication & agent assignment\n3. Multilingual WhatsApp & email viewing reminders\n\nReply with \"yes\" and I will send the exact pricing and rollout checklist for {{company}}.\n\nBest,\n{{sender_name}}"
+      "body": "Hi {{first_name}},\n\nTo keep it concrete, here is everything we install directly inside your own accounts in 48 hours:\n- Portal and web inquiries get a helpful reply in under 60 seconds, 24/7\n- Qualified buyers are routed to the right agent with clean CRM notes\n- Viewing reminders go out automatically via WhatsApp and email\n\nIt\u0027s a flat one-time setup of {{local_price}} — you own everything with zero ongoing agency fees.\n\nReply \"yes\" and I\u0027ll send the rollout checklist and timeline for {{company}}.\n\nBest,\n{{sender_name}}"
     },
     {
       "step": 4,
-      "delayDays": 14,
+      "delayDays": 9,
       "subjectVariants": [
-        "Closing the loop for {{company}}",
-        "Should I close your file for now?"
+        "Should I close the loop?",
+        "Closing the loop — {{company}}"
       ],
-      "body": "Hi {{name}},\n\nI do not want to crowd your inbox. If automating lead routing and client follow-up is not a priority for {{company}} this quarter, just let me know and I will close the loop.\n\nBest regards,\n{{sender_name}}"
+      "body": "Hi {{first_name}},\n\nI don\u0027t want to crowd your inbox — sounds like lead response might not be a priority for {{company}} right now.\n\nIf you ever want to tighten up after-hours inquiry follow-up later this quarter, just hit reply and I\u0027ll send everything over. Wishing your team a strong month in {{city}}.\n\nWarm regards,\n{{sender_name}}"
     }
   ]'::JSONB
 ) ON CONFLICT (name) DO NOTHING;

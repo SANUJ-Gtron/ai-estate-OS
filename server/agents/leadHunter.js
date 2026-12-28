@@ -387,18 +387,73 @@ export async function checkEmailMx(emailOrDomain) {
   }
 }
 
-function extractFirstPublicEmail(rawHtml) {
-  const mailto = rawHtml.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
-  if (mailto && !/example\.com|wixpress|sentry/i.test(mailto[1])) {
-    return mailto[1].toLowerCase();
+const JUNK_EMAIL_RE = /\.(png|jpg|jpeg|svg|webp|gif|css|js|woff2?|ttf|ico)$|^(no-?reply|donotreply|mailer-daemon|postmaster|abuse|privacy|gdpr|dpo|webmaster|hostmaster|root|admin@wordpress|wordpress@)|example\.(com|org|net)|wixpress|sentry|cloudflare|googletagmanager|schema\.org|w3\.org|yourdomain\./i;
+const PREFERRED_LOCAL_RE = /^(founder|ceo|director|owner|partner|hello|sales|enquiries|inquiries|enquiry|inquiry|contact|info|office|team|broker|lettings|property)/i;
+
+function rootDomainOf(hostname) {
+  const parts = String(hostname || '').toLowerCase().replace(/^www\./, '').split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
   }
-  const emailMatch = rawHtml.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-  const found = emailMatch.find((e) => !/\.(png|jpg|jpeg|svg|webp|gif|css|js|woff2?)$/i.test(e) && !/example\.com|wixpress|sentry/i.test(e));
-  return found ? found.toLowerCase() : '';
+  return lastTwo;
 }
 
-function extractContactPageUrl(rawHtml, baseUrl) {
+export function extractPublicEmails(rawHtml, siteHostname = '') {
+  const text = String(rawHtml || '');
+  if (!text) return [];
+
+  // Decode common HTML entities and [at] / (at) obfuscation found on real-estate agency contact pages
+  const decoded = text
+    .replace(/&#0*64;|&#x0*40;|&commat;/gi, '@')
+    .replace(/&#0*46;|&#x0*2e;/gi, '.')
+    .replace(/([a-zA-Z0-9._%+-]+)\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\s+at\s+)\s*([a-zA-Z0-9.-]+)\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\.)\s*([a-zA-Z]{2,})/gi, '$1@$2.$3');
+
+  const candidates = new Set();
+
+  // 1. JSON-LD Schema.org "email" fields (very common on brokerage sites)
+  const ldRe = /"email"\s*:\s*"([^"]{5,160})"/gi;
+  let m;
+  while ((m = ldRe.exec(decoded)) !== null) {
+    const clean = m[1].replace(/^mailto:/i, '').trim().toLowerCase();
+    if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) candidates.add(clean);
+  }
+
+  // 2. mailto: links
+  const mailtoRe = /mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi;
+  while ((m = mailtoRe.exec(decoded)) !== null) {
+    candidates.add(m[1].trim().toLowerCase());
+  }
+
+  // 3. Plaintext / decoded addresses
+  const rawMatches = decoded.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+  for (const raw of rawMatches) {
+    candidates.add(raw.trim().toLowerCase());
+  }
+
+  const filtered = [...candidates].filter((e) => !JUNK_EMAIL_RE.test(e) && e.length <= 120);
+  const siteRoot = rootDomainOf(siteHostname);
+
+  filtered.sort((a, b) => {
+    const scoreEmail = (email) => {
+      const [local, dom] = email.split('@');
+      let s = 0;
+      if (siteRoot && dom && rootDomainOf(dom) === siteRoot) s += 10;
+      if (PREFERRED_LOCAL_RE.test(local)) s += 4;
+      if (/^(gmail|outlook|hotmail|yahoo)\./.test(dom)) s -= 1;
+      return s;
+    };
+    return scoreEmail(b) - scoreEmail(a);
+  });
+
+  return filtered;
+}
+
+function extractContactPageUrls(rawHtml, baseUrl) {
   const base = new URL(baseUrl);
+  const found = [];
+  const seen = new Set([base.toString()]);
   const linkRe = /href=["']([^"'#]+)["']/gi;
   let match;
   while ((match = linkRe.exec(rawHtml)) !== null) {
@@ -407,14 +462,24 @@ function extractContactPageUrl(rawHtml, baseUrl) {
     try {
       const resolved = new URL(href, base);
       if (resolved.hostname !== base.hostname) continue;
-      if (/\/(contact|contact-us|contactus|get-in-touch|reach-us|about|about-us)\/?$/i.test(resolved.pathname)) {
-        return resolved.toString();
+      if (/\/(contact|contact-us|contactus|get-in-touch|reach-us|enquiry|enquiries|about|about-us|team|our-team|agents|brokers|office|offices)\/?$/i.test(resolved.pathname)) {
+        const str = resolved.toString();
+        if (!seen.has(str)) {
+          seen.add(str);
+          found.push(str);
+        }
       }
     } catch {
       // ignore malformed href
     }
   }
-  return '';
+  // Prioritize /contact links over /about or /team, max 2 subpages
+  found.sort((a, b) => (/contact|enquir/i.test(b) ? 1 : 0) - (/contact|enquir/i.test(a) ? 1 : 0));
+  if (found.length === 0) {
+    const fallback = new URL('/contact', base).toString();
+    if (!seen.has(fallback)) found.push(fallback);
+  }
+  return found.slice(0, 2);
 }
 
 export async function inspectWebsite(websiteUrl) {
@@ -459,6 +524,7 @@ export async function inspectWebsite(websiteUrl) {
       break;
     }
     const html = rawHtml.toLowerCase();
+    const currentHost = hostOf(currentUrl);
 
     const techStack = [];
     const techGaps = [];
@@ -478,11 +544,12 @@ export async function inspectWebsite(websiteUrl) {
     if (/wp-content|wordpress/i.test(html)) techStack.push('wordpress');
     if (/shopify|webflow|wix\.com|squarespace|next\/static/i.test(html)) techStack.push('modern_web');
 
-    // Public email extraction from homepage; if absent, check same-origin /contact page
-    let extractedEmail = extractFirstPublicEmail(rawHtml);
+    // Deep public email extraction from homepage; if absent, inspect up to 2 same-origin /contact /about subpages
+    let extractedEmail = extractPublicEmails(rawHtml, currentHost)[0] || '';
     if (!extractedEmail && res?.ok && Date.now() + 2500 < deadline) {
-      const contactUrl = extractContactPageUrl(rawHtml, currentUrl);
-      if (contactUrl) {
+      const contactUrls = extractContactPageUrls(rawHtml, currentUrl);
+      for (const contactUrl of contactUrls) {
+        if (extractedEmail || Date.now() + 2000 >= deadline) break;
         try {
           const safeContactUrl = await assertSafePublicUrl(contactUrl);
           const host = hostOf(safeContactUrl);
@@ -493,14 +560,14 @@ export async function inspectWebsite(websiteUrl) {
             headers: { 'User-Agent': WEBSITE_USER_AGENT }
           }, {
             retries: 0,
-            timeoutMs: Math.min(5000, WEBSITE_TIMEOUT_MS),
+            timeoutMs: Math.min(4500, WEBSITE_TIMEOUT_MS),
             limiter: hostLimiter,
             deadline,
             maxBodyChars: 100000,
             label: host
           }));
           if (contactOut.res.ok) {
-            extractedEmail = extractFirstPublicEmail(contactOut.body);
+            extractedEmail = extractPublicEmails(contactOut.body, currentHost)[0] || '';
           }
         } catch {
           // best-effort contact subpage lookup
@@ -671,6 +738,10 @@ export async function discoverFromOsm({ city = 'Mumbai', country = 'IN', limit =
     (
       node["office"="estate_agent"](area.searchArea);
       way["office"="estate_agent"](area.searchArea);
+      node["shop"="estate_agent"](area.searchArea);
+      way["shop"="estate_agent"](area.searchArea);
+      node["office"="property_management"](area.searchArea);
+      way["office"="property_management"](area.searchArea);
     );
     out center ${safeLimit};
   `;
@@ -839,31 +910,43 @@ async function runWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
+// High-paying luxury & high-commission global real estate hubs prioritized first (1.9x–3.0x INR value)
 export const GLOBAL_DISCOVERY_ROTATION = [
-  { country: 'IN', city: 'Mumbai' },
-  { country: 'IN', city: 'Bengaluru' },
   { country: 'AE', city: 'Dubai' },
   { country: 'GB', city: 'London' },
-  { country: 'US', city: 'Austin' },
-  { country: 'IN', city: 'Delhi' },
-  { country: 'IN', city: 'Pune' },
-  { country: 'IN', city: 'Hyderabad' },
-  { country: 'IN', city: 'Gurugram' },
   { country: 'US', city: 'Miami' },
-  { country: 'US', city: 'Dallas' },
+  { country: 'CH', city: 'Zurich' },
+  { country: 'US', city: 'Austin' },
+  { country: 'AU', city: 'Sydney' },
+  { country: 'SG', city: 'Singapore' },
+  { country: 'US', city: 'New York' },
   { country: 'GB', city: 'Manchester' },
   { country: 'AE', city: 'Abu Dhabi' },
-  { country: 'AU', city: 'Sydney' },
   { country: 'AU', city: 'Melbourne' },
-  { country: 'SG', city: 'Singapore' },
+  { country: 'US', city: 'Los Angeles' },
+  { country: 'CH', city: 'Geneva' },
+  { country: 'US', city: 'Dallas' },
   { country: 'IE', city: 'Dublin' },
   { country: 'NL', city: 'Amsterdam' },
-  { country: 'ES', city: 'Madrid' },
-  { country: 'DE', city: 'Berlin' },
+  { country: 'DE', city: 'Munich' },
+  { country: 'GB', city: 'Edinburgh' },
+  { country: 'US', city: 'Scottsdale' },
+  { country: 'US', city: 'San Diego' },
   { country: 'FR', city: 'Paris' },
-  { country: 'ZA', city: 'Cape Town' },
-  { country: 'MY', city: 'Kuala Lumpur' },
-  { country: 'NZ', city: 'Auckland' }
+  { country: 'DE', city: 'Frankfurt' },
+  { country: 'AU', city: 'Brisbane' },
+  { country: 'NZ', city: 'Auckland' },
+  { country: 'US', city: 'Boston' },
+  { country: 'US', city: 'Chicago' },
+  { country: 'DE', city: 'Berlin' },
+  { country: 'ES', city: 'Madrid' },
+  { country: 'ES', city: 'Marbella' },
+  { country: 'SA', city: 'Riyadh' },
+  { country: 'AU', city: 'Perth' },
+  { country: 'IN', city: 'Mumbai' },
+  { country: 'IN', city: 'Bengaluru' },
+  { country: 'IN', city: 'Gurugram' },
+  { country: 'IN', city: 'Delhi' }
 ];
 
 export function pickNextDiscoveryTarget(recentKeys = [], excludedCountries = []) {
@@ -1040,7 +1123,7 @@ export async function leadHunterAgent({ params = {} } = {}) {
            AND TRIM(COALESCE(email, '')) = ''
            AND TRIM(COALESCE(website, '')) <> ''
          ORDER BY updated_at ASC
-         LIMIT 8`
+         LIMIT 15`
       );
       await runWithConcurrency(missingEmailLeads, WEBSITE_MAX_CONCURRENT, async (row) => {
         try {

@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  GLOBAL_DISCOVERY_ROTATION,
+  pickNextDiscoveryTarget,
+  extractPublicEmails,
+  discoverFromOsm,
+  resetLeadHunterState
+} from '../server/agents/leadHunter.js';
+import {
+  HUMAN_SEQUENCE_STEPS,
+  buildHumanObservation,
+  getMarketPriorityRank,
+  formatHumanFooter
+} from '../server/agents/marketing.js';
+import { formatNegotiationDisclosure, LOCALIZED_TEMPLATES } from '../server/agents/negotiation.js';
+
+const realFetch = globalThis.fetch;
+
+test.afterEach(() => {
+  globalThis.fetch = realFetch;
+  resetLeadHunterState();
+  delete process.env.OVERPASS_MIRRORS;
+});
+
+test('High-paying global markets (US/UK/UAE/CH/AU/SG) come first in discovery rotation and outreach priority', () => {
+  const highPaying = new Set(['CH', 'US', 'GB', 'AE', 'AU', 'SG', 'DE', 'NL', 'IE', 'FR']);
+  const firstTen = GLOBAL_DISCOVERY_ROTATION.slice(0, 10);
+  assert.ok(firstTen.every((t) => highPaying.has(t.country)), `First 10 markets should be high-paying global hubs: ${firstTen.map((t) => t.country).join(',')}`);
+
+  const picked = pickNextDiscoveryTarget([], ['CA']);
+  assert.ok(highPaying.has(picked.country), `First auto target should be high-paying, got ${picked.country}`);
+
+  assert.ok(getMarketPriorityRank('CH') > getMarketPriorityRank('IN'));
+  assert.ok(getMarketPriorityRank('US') > getMarketPriorityRank('IN'));
+  assert.ok(getMarketPriorityRank('AE') > getMarketPriorityRank('IN'));
+  assert.ok(getMarketPriorityRank('GB') > getMarketPriorityRank('IN'));
+});
+
+test('extractPublicEmails mines JSON-LD, obfuscated [at], HTML entities, and prefers own domain', () => {
+  const html = `
+    <html>
+      <script type="application/ld+json">{"@type":"RealEstateAgent","email":"broker@mayfairhomes.co.uk"}</script>
+      <body>
+        <p>Support: help@thirdpartywidget.io</p>
+        <p>Write us at sales [at] dubaiestates.ae or hello&#64;prestige-realty.com</p>
+        <p>Ignore: noreply@mayfairhomes.co.uk, icon@2x.png, test@sentry.io</p>
+      </body>
+    </html>
+  `;
+  const emails = extractPublicEmails(html, 'mayfairhomes.co.uk');
+  assert.equal(emails[0], 'broker@mayfairhomes.co.uk', 'Should prioritize matching agency domain email');
+  assert.ok(emails.includes('sales@dubaiestates.ae'), 'Should decode [at] obfuscation');
+  assert.ok(emails.includes('hello@prestige-realty.com'), 'Should decode &#64; HTML entity');
+  assert.ok(!emails.some((e) => e.includes('noreply') || e.includes('sentry') || e.endsWith('.png')));
+});
+
+test('discoverFromOsm queries estate_agent offices, shops, and property_management for 3x free yield', async () => {
+  let capturedBody = '';
+  process.env.OVERPASS_MIRRORS = 'https://mock.overpass.test/api/interpreter';
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = decodeURIComponent(String(init?.body || ''));
+    return new Response(JSON.stringify({ elements: [{ tags: { name: 'Mayfair Prime Realty' } }] }), { status: 200 });
+  };
+  await discoverFromOsm({ city: 'London', country: 'GB', limit: 15 });
+  assert.match(capturedBody, /"office"="estate_agent"/);
+  assert.match(capturedBody, /"shop"="estate_agent"/);
+  assert.match(capturedBody, /"office"="property_management"/);
+});
+
+test('buildHumanObservation writes natural human prose with zero snake_case or AI buzzwords', () => {
+  const obs1 = buildHumanObservation({ company: 'Mayfair Prime', city: 'London', techGaps: ['no_crm', 'no_chat', 'no_whatsapp', 'no_booking'] });
+  assert.ok(!/no_crm|no_chat|no_whatsapp|no_booking|automation opportunities/i.test(obs1), `Robotic text leaked: ${obs1}`);
+  assert.ok(obs1.length >= 30 && obs1.length <= 240);
+
+  const obs2 = buildHumanObservation({ company: 'Desert Villas', city: 'Dubai', techGaps: ['no_website'] });
+  assert.ok(!/no_website/i.test(obs2));
+});
+
+test('HUMAN_SEQUENCE_STEPS are short, conversational, and free of AI clichés', () => {
+  assert.equal(HUMAN_SEQUENCE_STEPS.length, 4);
+  const banned = /\b(turnkey|ready-made|deduplication|lock-in|i hope this email finds you well|delve|leverage|synergy|ai-assisted client acquisition studio)\b/i;
+  for (const st of HUMAN_SEQUENCE_STEPS) {
+    assert.ok(Array.isArray(st.subjectVariants) && st.subjectVariants.length >= 2);
+    assert.ok(!banned.test(st.body), `Step ${st.step} contains robotic buzzword: ${st.body}`);
+    const words = st.body.trim().split(/\s+/).length;
+    assert.ok(words <= 115, `Step ${st.step} too long for human cold email (${words} words)`);
+  }
+});
+
+test('formatHumanFooter omits AI disclosure when disabled and avoids spammy opt-out wording', () => {
+  const noAi = formatHumanFooter({ aiDisclosure: false, physicalAddress: '14 Baker St, London', unsubUrl: 'https://example.com/u' });
+  assert.ok(!/AI|bot|studio/i.test(noAi));
+  assert.ok(!/TO OPT OUT IMMEDIATELY/i.test(noAi));
+  assert.match(noAi, /14 Baker St, London/);
+  assert.match(noAi, /https:\/\/example\.com\/u/);
+});
+
+test('Negotiation copy sounds like an intelligent human closer and respects aiDisclosure flag', () => {
+  const replyEn = LOCALIZED_TEMPLATES.en.interested('USD 2,000');
+  assert.ok(!/turnkey|deduplication|retainers that lock you/i.test(replyEn), `Robotic pitch in EN: ${replyEn}`);
+
+  const plain = formatNegotiationDisclosure('Hi there, happy to help.', { lang: 'en', aiDisclosure: false });
+  assert.equal(plain, 'Hi there, happy to help.');
+
+  const disclosed = formatNegotiationDisclosure('Hi there, happy to help.', { lang: 'en', aiDisclosure: true });
+  assert.ok(!disclosed.startsWith('[AI'), 'Should not lead with harsh [AI ...] bracket tag');
+  assert.match(disclosed, /AI/i);
+});

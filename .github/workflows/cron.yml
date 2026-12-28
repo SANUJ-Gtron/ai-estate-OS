@@ -2,10 +2,10 @@ name: Autonomous Acquisition Cron
 
 on:
   schedule:
-    # Runs every hour (free on GitHub Actions)
-    - cron: '15 * * * *'
-    # Daily autonomous lead discovery (08:30 UTC)
-    - cron: '30 8 * * *'
+    # Runs every 30 minutes (free on GitHub Actions) to keep Render awake and process outreach, replies, and closing 24x7
+    - cron: '*/30 * * * *'
+    # Autonomous multi-city high-ticket lead discovery every 3 hours (staggered at :15 so it never collides with tick)
+    - cron: '15 */3 * * *'
   workflow_dispatch:
     inputs:
       job:
@@ -21,7 +21,7 @@ jobs:
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          JOB_NAME: ${{ github.event.inputs.job || (github.event.schedule == '30 8 * * *' && 'discover' || 'tick') }}
+          JOB_NAME: ${{ github.event.inputs.job || (github.event.schedule == '15 */3 * * *' && 'discover' || 'tick') }}
         run: |
           if [ -z "$APP_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
             echo "Set APP_BASE_URL and CRON_SECRET in GitHub Repository Secrets first."
