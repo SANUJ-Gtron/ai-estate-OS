@@ -347,6 +347,31 @@ export async function marketingAgent({ params = {} } = {}) {
     };
   }
 
+  const TRANSIENT_PROVIDER_ERR_SQL = '(timeout|ETIMEDOUT|ECONNREFUSED|Brevo HTTP 40[13]|not yet activated|Gmail Script|Resend HTTP 40[13])';
+  const TRANSIENT_PROVIDER_ERR_RE = /(timeout|ETIMEDOUT|ECONNREFUSED|Brevo HTTP 40[13]|not yet activated|Gmail Script|Resend HTTP 40[13])/i;
+
+  // Auto-heal enrolled leads that were pushed into long 2h/30d backoffs solely due to earlier
+  // SMTP port-block timeouts, Brevo activation, or Gmail Script setup errors (never touches opted-out or CASL-blocked leads).
+  if (!dryRun) {
+    await query(
+      `UPDATE leads l
+       SET next_action_at = NOW(), updated_at = NOW()
+       WHERE l.stage = 'enrolled'
+         AND TRIM(COALESCE(l.email, '')) <> ''
+         AND l.next_action_at > NOW() + INTERVAL '15 minutes'
+         AND NOT EXISTS (
+           SELECT 1 FROM outreach_messages om
+           WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status IN ('sent', 'blocked')
+         )
+         AND EXISTS (
+           SELECT 1 FROM outreach_messages om
+           WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'failed'
+             AND COALESCE(om.block_reason, '') ~* $1
+         )`,
+      [TRANSIENT_PROVIDER_ERR_SQL]
+    );
+  }
+
   // 2. Dispatch due sequence steps respecting warm-up cap, prioritizing high-ticket global markets first.
   // Fetch a generous candidate pool (at least 50) so blocked/opted-out/failed leads NEVER starve valid leads.
   // In LIVE mode, leads that ONLY have dry-run 'simulated' rows (and no real sent/failed/blocked rows)
@@ -356,7 +381,7 @@ export async function marketingAgent({ params = {} } = {}) {
     `SELECT * FROM (
        SELECT l.*,
               COALESCE((SELECT MAX(step) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = ANY($3::text[])), 0)::int AS last_step,
-              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'failed' AND om.created_at >= NOW() - INTERVAL '7 days' AND COALESCE(om.block_reason, '') !~* '(timeout|Brevo HTTP 40[13]|not yet activated)'), 0)::int AS fail_count,
+              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'failed' AND om.created_at >= NOW() - INTERVAL '7 days' AND COALESCE(om.block_reason, '') !~* $5), 0)::int AS fail_count,
               COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status = ANY($3::text[])), 0)::int AS wa_sent_count,
               EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'simulated') AS has_simulated,
               EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status IN ('sent', 'failed', 'blocked')) AS has_live_attempt
@@ -374,7 +399,7 @@ export async function marketingAgent({ params = {} } = {}) {
            )
      ORDER BY ${MARKET_PRIORITY_SQL.replace(/country/g, 'sub.country')} DESC, sub.score DESC, sub.created_at ASC
      LIMIT $1`,
-    [queryLimit, maxStepNum, countedStatuses, dryRun]
+    [queryLimit, maxStepNum, countedStatuses, dryRun, TRANSIENT_PROVIDER_ERR_SQL]
   );
 
   let sent = 0;
@@ -501,10 +526,11 @@ export async function marketingAgent({ params = {} } = {}) {
         if (sendRes.status === 'sent') sent += 1;
         else simulated += 1;
       } else {
-        // Back off failed sends for 2 hours; park for 30 days after 3 failures so dead mailboxes don't retry forever
+        // Use short 10-minute backoff for provider/config glitches; back off dead recipient mailboxes for 2h / 30d
         lastError = sendRes.error || 'SMTP send failed';
         consecutiveFailures += 1;
-        const nextBackoff = (Number(lead.fail_count) + 1) >= 3 ? '30 days' : '2 hours';
+        const isTransient = TRANSIENT_PROVIDER_ERR_RE.test(lastError);
+        const nextBackoff = isTransient ? '10 minutes' : ((Number(lead.fail_count) + 1) >= 3 ? '30 days' : '2 hours');
         await query(
           `UPDATE leads SET next_action_at = NOW() + ($2)::interval, updated_at = NOW() WHERE id = $1`,
           [lead.id, nextBackoff]
@@ -547,23 +573,25 @@ export async function marketingAgent({ params = {} } = {}) {
     }
   }
 
-  // Diagnostic snapshot so operator knows immediately why any leads were not emailed
+  // Diagnostic snapshot so operator knows immediately how many leads are queued vs waiting follow-up
   const { rows: diagRows } = await query(`
     SELECT
       COUNT(*) FILTER (WHERE TRIM(COALESCE(email, '')) <> '' AND stage NOT IN ('opted_out', 'disqualified'))::int AS with_email,
+      COUNT(*) FILTER (WHERE stage = 'enrolled')::int AS enrolled_queue,
       COUNT(*) FILTER (WHERE TRIM(COALESCE(email, '')) = '' AND stage IN ('discovered', 'enriched'))::int AS without_email,
       COUNT(*) FILTER (WHERE stage = 'contacted' AND next_action_at > NOW())::int AS waiting_followup
     FROM leads
   `);
-  const diag = diagRows[0] || { with_email: 0, without_email: 0, waiting_followup: 0 };
+  const diag = diagRows[0] || { with_email: 0, enrolled_queue: 0, without_email: 0, waiting_followup: 0 };
 
   const errNote = lastError ? ` [Last error: ${lastError.slice(0, 120)}]` : '';
   return {
-    summary: `Enrolled ${enrolled} leads; emails ${dryRun ? `${simulated} simulated (dry-run)` : `${sent} sent`} (today ${warmup.sentToday + (dryRun ? simulated : sent)}/${warmup.capToday}), ${blocked} blocked${failed ? `, ${failed} failed` : ''}${errNote}.`,
+    summary: `Newly enrolled ${enrolled} (${diag.enrolled_queue} in queue); emails ${dryRun ? `${simulated} simulated (dry-run)` : `${sent} sent`} (today ${warmup.sentToday + (dryRun ? simulated : sent)}/${warmup.capToday}), ${blocked} blocked${failed ? `, ${failed} failed` : ''}${errNote}.`,
     output: {
       mode: settings.mode,
       warmup,
       enrolled,
+      enrolledQueue: diag.enrolled_queue,
       sent,
       simulated,
       blocked,
