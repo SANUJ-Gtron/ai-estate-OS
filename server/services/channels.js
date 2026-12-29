@@ -91,6 +91,57 @@ function getTransporter() {
   return smtpTransporter;
 }
 
+async function sendViaBrevo({ apiKey, to, subject, text, senderLabel, senderAddr, headers }) {
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'api-key': apiKey
+    },
+    body: JSON.stringify({
+      sender: { name: senderLabel, email: senderAddr },
+      replyTo: { name: senderLabel, email: senderAddr },
+      to: [{ email: to }],
+      subject,
+      textContent: text,
+      ...(Object.keys(headers).length ? { headers } : {})
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { status: 'failed', error: `Brevo HTTP ${res.status}: ${data.message || data.code || 'send failed'}` };
+  }
+  await incrementUsage('emails_sent', 1).catch(() => {});
+  return { status: 'sent', messageId: data.messageId || '' };
+}
+
+async function sendViaResend({ apiKey, to, subject, text, senderLabel, senderAddr, headers }) {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      from: `"${String(senderLabel).replace(/"/g, '')}" <${senderAddr}>`,
+      to: [to],
+      reply_to: senderAddr,
+      subject,
+      text,
+      ...(Object.keys(headers).length ? { headers } : {})
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { status: 'failed', error: `Resend HTTP ${res.status}: ${data.message || data.name || 'send failed'}` };
+  }
+  await incrementUsage('emails_sent', 1).catch(() => {});
+  return { status: 'sent', messageId: data.id || '' };
+}
+
 export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubscribeUrl, dryRun = true }) {
   const cleanTo = String(to || '').trim().toLowerCase();
   if (!isValidEmailAddress(cleanTo)) {
@@ -99,10 +150,6 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
   if (dryRun) {
     return { status: 'simulated', messageId: `sim-${Date.now()}` };
   }
-  const transporter = getTransporter();
-  if (!transporter) {
-    return { status: 'failed', error: 'SMTP is not configured' };
-  }
   const env = loadEnv();
   const senderAddr = fromEmail || env.SMTP_FROM_EMAIL || env.SMTP_USER;
   const senderLabel = fromName || env.SMTP_FROM_NAME || 'Real Estate Automation Studio';
@@ -110,6 +157,33 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
   const headers = unsubscribeUrl
     ? { 'List-Unsubscribe': `<${unsubscribeUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
     : {};
+
+  // Prefer HTTPS Email APIs (port 443) so Render Free / cloud hosts that block SMTP ports 25/465/587 deliver reliably
+  if (env.BREVO_API_KEY) {
+    if (!isValidEmailAddress(senderAddr)) {
+      return { status: 'failed', error: 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Brevo' };
+    }
+    try {
+      return await sendViaBrevo({ apiKey: env.BREVO_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+    } catch (err) {
+      return { status: 'failed', error: `Brevo network error: ${String(err.message || err).slice(0, 220)}` };
+    }
+  }
+  if (env.RESEND_API_KEY) {
+    if (!isValidEmailAddress(senderAddr)) {
+      return { status: 'failed', error: 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Resend' };
+    }
+    try {
+      return await sendViaResend({ apiKey: env.RESEND_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+    } catch (err) {
+      return { status: 'failed', error: `Resend network error: ${String(err.message || err).slice(0, 220)}` };
+    }
+  }
+
+  const transporter = getTransporter();
+  if (!transporter) {
+    return { status: 'failed', error: 'No email transport configured (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_*)' };
+  }
 
   try {
     const info = await transporter.sendMail({
@@ -124,9 +198,12 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
   } catch (err) {
     // Reset cached transporter so a dropped socket or stale auth session doesn't poison subsequent emails
     smtpTransporter = null;
-    const detail = err.response || err.message || 'SMTP send failed';
+    const rawDetail = String(err.response || err.message || 'SMTP send failed');
+    const detail = /timeout|ETIMEDOUT|ECONNREFUSED/i.test(rawDetail)
+      ? `${rawDetail} (Render Free blocks SMTP ports 25/465/587 — add free BREVO_API_KEY for HTTPS delivery)`
+      : rawDetail;
     console.warn(`[channels] SMTP send failed to ${cleanTo}: ${detail}`);
-    return { status: 'failed', error: String(detail).slice(0, 300) };
+    return { status: 'failed', error: detail.slice(0, 300) };
   }
 }
 

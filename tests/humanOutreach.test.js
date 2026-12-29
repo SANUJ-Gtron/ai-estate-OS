@@ -14,7 +14,8 @@ import {
   formatHumanFooter
 } from '../server/agents/marketing.js';
 import { formatNegotiationDisclosure, LOCALIZED_TEMPLATES } from '../server/agents/negotiation.js';
-import { resolveSmtpTransportOptions } from '../server/services/channels.js';
+import { resolveSmtpTransportOptions, sendEmail } from '../server/services/channels.js';
+import { resetEnvCache } from '../server/config/env.js';
 
 const realFetch = globalThis.fetch;
 
@@ -22,6 +23,10 @@ test.afterEach(() => {
   globalThis.fetch = realFetch;
   resetLeadHunterState();
   delete process.env.OVERPASS_MIRRORS;
+  delete process.env.BREVO_API_KEY;
+  delete process.env.RESEND_API_KEY;
+  delete process.env.DATABASE_URL;
+  resetEnvCache();
 });
 
 test('High-paying global markets (US/UK/UAE/CH/AU/SG) come first in discovery rotation and outreach priority', () => {
@@ -119,4 +124,50 @@ test('resolveSmtpTransportOptions enforces IPv4 and smart TLS for ports 465 vs 5
   assert.equal(p465.secure, true);
   assert.equal(p465.family, 4);
 });
+
+test('sendEmail delivers over HTTPS port 443 via Brevo API and Resend API when configured', async () => {
+  process.env.DATABASE_URL = 'postgres://localhost:5432/test';
+  process.env.BREVO_API_KEY = 'xkeysib-test-brevo';
+  resetEnvCache();
+
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), headers: init?.headers || {}, body: JSON.parse(init?.body || '{}') });
+    return new Response(JSON.stringify({ messageId: '<brevo-123@relay>', id: 'resend-456' }), { status: 201 });
+  };
+
+  const bRes = await sendEmail({
+    to: 'broker@mayfair.co.uk',
+    subject: 'Quick question',
+    text: 'Hi team',
+    fromName: 'Sanuj',
+    fromEmail: 'sanuj@example.com',
+    unsubscribeUrl: 'https://ai-estate-os.onrender.com/unsubscribe?t=1',
+    dryRun: false
+  });
+  assert.equal(bRes.status, 'sent');
+  assert.equal(bRes.messageId, '<brevo-123@relay>');
+  assert.equal(calls[0].url, 'https://api.brevo.com/v3/smtp/email');
+  assert.equal(calls[0].headers['api-key'], 'xkeysib-test-brevo');
+  assert.equal(calls[0].body.replyTo.email, 'sanuj@example.com');
+  assert.match(calls[0].body.headers['List-Unsubscribe'], /unsubscribe/);
+
+  delete process.env.BREVO_API_KEY;
+  process.env.RESEND_API_KEY = 're_test_123';
+  resetEnvCache();
+
+  const rRes = await sendEmail({
+    to: 'broker@dubai.ae',
+    subject: 'Quick question',
+    text: 'Hi team',
+    fromName: 'Sanuj',
+    fromEmail: 'sanuj@example.com',
+    dryRun: false
+  });
+  assert.equal(rRes.status, 'sent');
+  assert.equal(rRes.messageId, 'resend-456');
+  assert.equal(calls[1].url, 'https://api.resend.com/emails');
+  assert.equal(calls[1].headers.Authorization, 'Bearer re_test_123');
+});
+
 

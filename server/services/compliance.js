@@ -199,7 +199,14 @@ export async function evaluateLaunchChecklist(settingsOverride = null) {
   const hasPaymentGateway = razorpayReady || stripeReady || paypalReady;
   const readyGateways = [razorpayReady ? 'Razorpay' : null, stripeReady ? 'Stripe' : null, paypalReady ? 'PayPal' : null].filter(Boolean);
 
-  const hasSmtp = Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
+  const hasEmailTransport = Boolean(env.BREVO_API_KEY || env.RESEND_API_KEY || (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS));
+  const emailTransportDetail = env.BREVO_API_KEY
+    ? 'Brevo HTTPS API ready (port 443 — 300 free emails/day).'
+    : env.RESEND_API_KEY
+      ? 'Resend HTTPS API ready (port 443 — 100 free emails/day).'
+      : env.SMTP_HOST
+        ? `SMTP configured via ${env.SMTP_HOST}:${env.SMTP_PORT}.`
+        : 'Set BREVO_API_KEY (recommended on Render Free), RESEND_API_KEY, or SMTP_* env vars.';
   const hasLlm = Boolean(env.GEMINI_API_KEY || env.GROQ_API_KEY || env.OPENROUTER_API_KEY);
   const hasStrongCron = Boolean(env.CRON_SECRET && !env.CRON_SECRET.startsWith('dev-only-'));
   const senderValid = EMAIL_RE.test(String(s.sender_email || '').trim());
@@ -229,9 +236,9 @@ export async function evaluateLaunchChecklist(settingsOverride = null) {
     },
     {
       key: 'smtp_configured',
-      label: 'Outbound SMTP mailbox configured (own domain)',
-      ok: hasSmtp,
-      detail: hasSmtp ? `SMTP ready via ${env.SMTP_HOST}:${env.SMTP_PORT}.` : 'Set SMTP_HOST, SMTP_USER, SMTP_PASS in environment variables.',
+      label: 'Outbound email sender configured (Brevo/Resend HTTPS or SMTP)',
+      ok: hasEmailTransport,
+      detail: emailTransportDetail,
       required: true
     },
     {
