@@ -65,19 +65,28 @@ export function isValidEmailAddress(email) {
   return EMAIL_ADDR_RE.test(String(email || '').trim());
 }
 
+export function resolveSmtpTransportOptions(env) {
+  const port = Number(env.SMTP_PORT) || 465;
+  // Port 465 is always implicit TLS; port 587 is always STARTTLS (never implicit SSL, which hangs for 10s)
+  const secure = port === 465 ? true : port === 587 ? false : String(env.SMTP_SECURE) !== 'false';
+  return {
+    host: env.SMTP_HOST,
+    port,
+    secure,
+    ...(port === 587 ? { requireTLS: true } : {}),
+    family: 4,
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 12000,
+    auth: { user: env.SMTP_USER, pass: env.SMTP_PASS }
+  };
+}
+
 function getTransporter() {
   const env = loadEnv();
   if (!env.SMTP_HOST || !env.SMTP_USER || !env.SMTP_PASS) return null;
   if (!smtpTransporter) {
-    smtpTransporter = nodemailer.createTransport({
-      host: env.SMTP_HOST,
-      port: env.SMTP_PORT,
-      secure: String(env.SMTP_SECURE) !== 'false',
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 15000,
-      auth: { user: env.SMTP_USER, pass: env.SMTP_PASS }
-    });
+    smtpTransporter = nodemailer.createTransport(resolveSmtpTransportOptions(env));
   }
   return smtpTransporter;
 }

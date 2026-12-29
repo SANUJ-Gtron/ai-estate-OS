@@ -14,6 +14,7 @@ import {
   formatHumanFooter
 } from '../server/agents/marketing.js';
 import { formatNegotiationDisclosure, LOCALIZED_TEMPLATES } from '../server/agents/negotiation.js';
+import { resolveSmtpTransportOptions } from '../server/services/channels.js';
 
 const realFetch = globalThis.fetch;
 
@@ -107,3 +108,15 @@ test('Negotiation copy sounds like an intelligent human closer and respects aiDi
   assert.ok(!disclosed.startsWith('[AI'), 'Should not lead with harsh [AI ...] bracket tag');
   assert.match(disclosed, /AI/i);
 });
+
+test('resolveSmtpTransportOptions enforces IPv4 and smart TLS for ports 465 vs 587', () => {
+  const p587 = resolveSmtpTransportOptions({ SMTP_HOST: 'smtp.gmail.com', SMTP_PORT: 587, SMTP_SECURE: 'true', SMTP_USER: 'u', SMTP_PASS: 'p' });
+  assert.equal(p587.secure, false);
+  assert.equal(p587.requireTLS, true);
+  assert.equal(p587.family, 4);
+
+  const p465 = resolveSmtpTransportOptions({ SMTP_HOST: 'smtp.gmail.com', SMTP_PORT: 465, SMTP_SECURE: 'false', SMTP_USER: 'u', SMTP_PASS: 'p' });
+  assert.equal(p465.secure, true);
+  assert.equal(p465.family, 4);
+});
+

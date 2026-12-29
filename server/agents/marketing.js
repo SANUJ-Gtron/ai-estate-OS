@@ -255,12 +255,14 @@ async function pickSubjectVariant(variants) {
 
 export async function marketingAgent({ params = {} } = {}) {
   const env = loadEnv();
+  const runStartedAt = Date.now();
+  const maxDurationMs = Math.max(15000, Number(params.maxDurationMs) || 65000);
   const settings = await getSettingsRow();
   const dryRun = settings.mode !== 'live';
   const countedStatuses = buildOutreachStatusFilter(settings.mode);
   const warmup = await getWarmupStatus(settings);
   const remainingToday = Math.max(0, warmup.capToday - warmup.sentToday);
-  const maxSends = Math.min(Number(params.maxSends) || 20, remainingToday);
+  const maxSends = Math.min(Number(params.maxSends) || 10, remainingToday);
 
   const { rows: seqRows } = await query(`SELECT * FROM sequences WHERE active = TRUE AND channel = 'email' ORDER BY created_at ASC LIMIT 1`);
   const sequence = seqRows[0];
@@ -379,11 +381,14 @@ export async function marketingAgent({ params = {} } = {}) {
   let simulated = 0;
   let blocked = 0;
   let failed = 0;
+  let consecutiveFailures = 0;
   let whatsappSent = 0;
   let lastError = '';
 
   for (const lead of dueLeads) {
     if (sent + simulated >= maxSends) break;
+    if (Date.now() - runStartedAt >= maxDurationMs) break;
+    if (!dryRun && consecutiveFailures >= 3) break;
 
     const nextStepNum = Number(lead.last_step) + 1;
     const stepDef = steps.find((s) => Number(s.step) === nextStepNum);
@@ -420,7 +425,7 @@ export async function marketingAgent({ params = {} } = {}) {
 
       const subject = renderTemplate(picked.subject, vars);
       let renderedBody = renderTemplate(stepDef.body, vars);
-      if (nextStepNum === 1) {
+      if (nextStepNum === 1 && (Date.now() - runStartedAt) < maxDurationMs * 0.65) {
         const polished = await maybeHumanizeStepOne({ env, lead, vars, subject, body: renderedBody });
         renderedBody = polished.body;
       }
@@ -473,6 +478,7 @@ export async function marketingAgent({ params = {} } = {}) {
       );
 
       if (sendRes.status === 'sent' || sendRes.status === 'simulated') {
+        consecutiveFailures = 0;
         await query(
           `INSERT INTO variant_stats (variant, sent, replies) VALUES ($1, 1, 0)
            ON CONFLICT (variant) DO UPDATE SET sent = variant_stats.sent + 1, updated_at = NOW()`,
@@ -497,6 +503,7 @@ export async function marketingAgent({ params = {} } = {}) {
       } else {
         // Back off failed sends for 2 hours; park for 30 days after 3 failures so dead mailboxes don't retry forever
         lastError = sendRes.error || 'SMTP send failed';
+        consecutiveFailures += 1;
         const nextBackoff = (Number(lead.fail_count) + 1) >= 3 ? '30 days' : '2 hours';
         await query(
           `UPDATE leads SET next_action_at = NOW() + ($2)::interval, updated_at = NOW() WHERE id = $1`,
