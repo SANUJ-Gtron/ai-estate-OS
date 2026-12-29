@@ -91,13 +91,45 @@ function getTransporter() {
   return smtpTransporter;
 }
 
+async function sendViaGmailScript({ scriptUrl, secret, to, subject, text, senderLabel, senderAddr }) {
+  const res = await fetch(scriptUrl, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      secret,
+      to,
+      subject,
+      text,
+      fromName: senderLabel,
+      replyTo: isValidEmailAddress(senderAddr) ? senderAddr : ''
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return {
+      status: 'failed',
+      error: `Gmail Script HTTP ${res.status}: returned non-JSON (set Web App access to "Anyone" and use the /exec URL)`
+    };
+  }
+  if (!res.ok || !data?.ok) {
+    return { status: 'failed', error: `Gmail Script error: ${data?.error || `HTTP ${res.status}`}` };
+  }
+  await incrementUsage('emails_sent', 1).catch(() => {});
+  return { status: 'sent', messageId: data.messageId || `gas-${Date.now()}` };
+}
+
 async function sendViaBrevo({ apiKey, to, subject, text, senderLabel, senderAddr, headers }) {
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'api-key': apiKey
+      'api-key': String(apiKey).trim()
     },
     body: JSON.stringify({
       sender: { name: senderLabel, email: senderAddr },
@@ -122,7 +154,7 @@ async function sendViaResend({ apiKey, to, subject, text, senderLabel, senderAdd
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
+      Authorization: `Bearer ${String(apiKey).trim()}`
     },
     body: JSON.stringify({
       from: `"${String(senderLabel).replace(/"/g, '')}" <${senderAddr}>`,
@@ -158,31 +190,64 @@ export async function sendEmail({ to, subject, text, fromName, fromEmail, unsubs
     ? { 'List-Unsubscribe': `<${unsubscribeUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
     : {};
 
-  // Prefer HTTPS Email APIs (port 443) so Render Free / cloud hosts that block SMTP ports 25/465/587 deliver reliably
-  if (env.BREVO_API_KEY) {
-    if (!isValidEmailAddress(senderAddr)) {
-      return { status: 'failed', error: 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Brevo' };
-    }
+  // Prefer HTTPS Email channels (port 443) so Render Free / cloud hosts that block SMTP ports 25/465/587 deliver reliably.
+  // Priority 1: Personal Gmail Apps Script HTTPS Relay (100/day direct from Gmail Sent box, zero approval needed)
+  let primaryError = '';
+  if (env.GMAIL_SCRIPT_URL) {
     try {
-      return await sendViaBrevo({ apiKey: env.BREVO_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+      const gasRes = await sendViaGmailScript({
+        scriptUrl: String(env.GMAIL_SCRIPT_URL).trim(),
+        secret: String(env.GMAIL_SCRIPT_SECRET || env.CRON_SECRET || '').trim(),
+        to: cleanTo,
+        subject,
+        text,
+        senderLabel,
+        senderAddr
+      });
+      if (gasRes.status === 'sent') return gasRes;
+      primaryError = gasRes.error || 'Gmail Script send failed';
     } catch (err) {
-      return { status: 'failed', error: `Brevo network error: ${String(err.message || err).slice(0, 220)}` };
+      primaryError = `Gmail Script network error: ${String(err.message || err).slice(0, 220)}`;
     }
   }
-  if (env.RESEND_API_KEY) {
+
+  // Priority 2: Brevo HTTPS API (300/day free once activated)
+  if (env.BREVO_API_KEY) {
     if (!isValidEmailAddress(senderAddr)) {
-      return { status: 'failed', error: 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Resend' };
+      return { status: 'failed', error: primaryError || 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Brevo' };
     }
     try {
-      return await sendViaResend({ apiKey: env.RESEND_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+      const brevoRes = await sendViaBrevo({ apiKey: env.BREVO_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+      if (brevoRes.status === 'sent') return brevoRes;
+      return { status: 'failed', error: primaryError ? `${primaryError} | Fallback ${brevoRes.error}` : brevoRes.error };
     } catch (err) {
-      return { status: 'failed', error: `Resend network error: ${String(err.message || err).slice(0, 220)}` };
+      const bErr = `Brevo network error: ${String(err.message || err).slice(0, 220)}`;
+      return { status: 'failed', error: primaryError ? `${primaryError} | Fallback ${bErr}` : bErr };
     }
+  }
+
+  // Priority 3: Resend HTTPS API (100/day free with verified domain)
+  if (env.RESEND_API_KEY) {
+    if (!isValidEmailAddress(senderAddr)) {
+      return { status: 'failed', error: primaryError || 'Sender email must be configured in Settings or SMTP_FROM_EMAIL for Resend' };
+    }
+    try {
+      const resendRes = await sendViaResend({ apiKey: env.RESEND_API_KEY, to: cleanTo, subject, text, senderLabel, senderAddr, headers });
+      if (resendRes.status === 'sent') return resendRes;
+      return { status: 'failed', error: primaryError ? `${primaryError} | Fallback ${resendRes.error}` : resendRes.error };
+    } catch (err) {
+      const rErr = `Resend network error: ${String(err.message || err).slice(0, 220)}`;
+      return { status: 'failed', error: primaryError ? `${primaryError} | Fallback ${rErr}` : rErr };
+    }
+  }
+
+  if (primaryError) {
+    return { status: 'failed', error: primaryError };
   }
 
   const transporter = getTransporter();
   if (!transporter) {
-    return { status: 'failed', error: 'No email transport configured (set BREVO_API_KEY, RESEND_API_KEY, or SMTP_*)' };
+    return { status: 'failed', error: 'No email transport configured (set GMAIL_SCRIPT_URL, BREVO_API_KEY, RESEND_API_KEY, or SMTP_*)' };
   }
 
   try {

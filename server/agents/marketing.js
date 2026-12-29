@@ -356,7 +356,7 @@ export async function marketingAgent({ params = {} } = {}) {
     `SELECT * FROM (
        SELECT l.*,
               COALESCE((SELECT MAX(step) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = ANY($3::text[])), 0)::int AS last_step,
-              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'failed' AND om.created_at >= NOW() - INTERVAL '7 days' AND COALESCE(om.block_reason, '') NOT ILIKE '%timeout%'), 0)::int AS fail_count,
+              COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'failed' AND om.created_at >= NOW() - INTERVAL '7 days' AND COALESCE(om.block_reason, '') !~* '(timeout|Brevo HTTP 40[13]|not yet activated)'), 0)::int AS fail_count,
               COALESCE((SELECT COUNT(*) FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'whatsapp' AND om.status = ANY($3::text[])), 0)::int AS wa_sent_count,
               EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status = 'simulated') AS has_simulated,
               EXISTS(SELECT 1 FROM outreach_messages om WHERE om.lead_id = l.id AND om.channel = 'email' AND om.status IN ('sent', 'failed', 'blocked')) AS has_live_attempt

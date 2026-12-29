@@ -199,14 +199,16 @@ export async function evaluateLaunchChecklist(settingsOverride = null) {
   const hasPaymentGateway = razorpayReady || stripeReady || paypalReady;
   const readyGateways = [razorpayReady ? 'Razorpay' : null, stripeReady ? 'Stripe' : null, paypalReady ? 'PayPal' : null].filter(Boolean);
 
-  const hasEmailTransport = Boolean(env.BREVO_API_KEY || env.RESEND_API_KEY || (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS));
-  const emailTransportDetail = env.BREVO_API_KEY
-    ? 'Brevo HTTPS API ready (port 443 — 300 free emails/day).'
-    : env.RESEND_API_KEY
-      ? 'Resend HTTPS API ready (port 443 — 100 free emails/day).'
-      : env.SMTP_HOST
-        ? `SMTP configured via ${env.SMTP_HOST}:${env.SMTP_PORT}.`
-        : 'Set BREVO_API_KEY (recommended on Render Free), RESEND_API_KEY, or SMTP_* env vars.';
+  const hasEmailTransport = Boolean(env.GMAIL_SCRIPT_URL || env.BREVO_API_KEY || env.RESEND_API_KEY || (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS));
+  const emailTransportDetail = env.GMAIL_SCRIPT_URL
+    ? 'Gmail Apps Script HTTPS Relay ready (port 443 — 100 free emails/day from Gmail).'
+    : env.BREVO_API_KEY
+      ? 'Brevo HTTPS API ready (port 443 — 300 free emails/day).'
+      : env.RESEND_API_KEY
+        ? 'Resend HTTPS API ready (port 443 — 100 free emails/day).'
+        : env.SMTP_HOST
+          ? `SMTP configured via ${env.SMTP_HOST}:${env.SMTP_PORT}.`
+          : 'Set GMAIL_SCRIPT_URL, BREVO_API_KEY (recommended on Render Free), RESEND_API_KEY, or SMTP_* env vars.';
   const hasLlm = Boolean(env.GEMINI_API_KEY || env.GROQ_API_KEY || env.OPENROUTER_API_KEY);
   const hasStrongCron = Boolean(env.CRON_SECRET && !env.CRON_SECRET.startsWith('dev-only-'));
   const senderValid = EMAIL_RE.test(String(s.sender_email || '').trim());

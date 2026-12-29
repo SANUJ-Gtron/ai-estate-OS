@@ -35,6 +35,8 @@ const EnvSchema = z.object({
   // Live FX rates (free Frankfurter API by default)
   FX_API_URL: optionalString(z.string().url().default('https://api.frankfurter.app/latest?from=INR')),
 
+  GMAIL_SCRIPT_URL: z.string().optional().default(''),
+  GMAIL_SCRIPT_SECRET: z.string().optional().default(''),
   BREVO_API_KEY: z.string().optional().default(''),
   RESEND_API_KEY: z.string().optional().default(''),
   SMTP_HOST: z.string().optional().default(''),
@@ -141,14 +143,16 @@ export function getIntegrationStatus(env) {
     {
       key: 'smtp',
       label: 'Outbound Email (HTTPS API / SMTP)',
-      configured: Boolean(env.BREVO_API_KEY || env.RESEND_API_KEY || (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS)),
-      detail: env.BREVO_API_KEY
-        ? 'Brevo HTTPS API ready (port 443 — works on Render Free, 300/day)'
-        : env.RESEND_API_KEY
-          ? 'Resend HTTPS API ready (port 443 — works on Render Free, 100/day)'
-          : env.SMTP_HOST
-            ? `${env.SMTP_HOST}:${env.SMTP_PORT} (Note: Render Free blocks outbound SMTP ports 25/465/587 — add BREVO_API_KEY)`
-            : 'Not configured — add free BREVO_API_KEY (recommended for Render Free)'
+      configured: Boolean(env.GMAIL_SCRIPT_URL || env.BREVO_API_KEY || env.RESEND_API_KEY || (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS)),
+      detail: env.GMAIL_SCRIPT_URL
+        ? `Gmail Apps Script HTTPS ready (port 443 — 100/day from your Gmail${env.BREVO_API_KEY ? ' + Brevo fallback' : ''})`
+        : env.BREVO_API_KEY
+          ? 'Brevo HTTPS API ready (port 443 — works on Render Free, 300/day)'
+          : env.RESEND_API_KEY
+            ? 'Resend HTTPS API ready (port 443 — works on Render Free, 100/day)'
+            : env.SMTP_HOST
+              ? `${env.SMTP_HOST}:${env.SMTP_PORT} (Note: Render Free blocks outbound SMTP ports 25/465/587 — add GMAIL_SCRIPT_URL or BREVO_API_KEY)`
+              : 'Not configured — add free GMAIL_SCRIPT_URL or BREVO_API_KEY (recommended for Render Free)'
     },
     {
       key: 'imap',

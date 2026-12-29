@@ -23,6 +23,8 @@ test.afterEach(() => {
   globalThis.fetch = realFetch;
   resetLeadHunterState();
   delete process.env.OVERPASS_MIRRORS;
+  delete process.env.GMAIL_SCRIPT_URL;
+  delete process.env.GMAIL_SCRIPT_SECRET;
   delete process.env.BREVO_API_KEY;
   delete process.env.RESEND_API_KEY;
   delete process.env.DATABASE_URL;
@@ -169,5 +171,53 @@ test('sendEmail delivers over HTTPS port 443 via Brevo API and Resend API when c
   assert.equal(calls[1].url, 'https://api.resend.com/emails');
   assert.equal(calls[1].headers.Authorization, 'Bearer re_test_123');
 });
+
+test('sendEmail delivers via Gmail Apps Script HTTPS relay first and falls back to Brevo if quota is hit', async () => {
+  process.env.DATABASE_URL = 'postgres://localhost:5432/test';
+  process.env.GMAIL_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycb_test/exec';
+  process.env.GMAIL_SCRIPT_SECRET = 'relay-secret-999';
+  process.env.BREVO_API_KEY = 'xkeysib-fallback';
+  resetEnvCache();
+
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init?.body || '{}') });
+    if (calls.length === 1) {
+      return new Response(JSON.stringify({ ok: true, messageId: 'gas-777', remainingQuota: 99 }), { status: 200 });
+    }
+    if (String(url).includes('script.google.com')) {
+      return new Response(JSON.stringify({ ok: false, error: 'Service invoked too many times for one day: email.' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ messageId: '<brevo-fallback@relay>' }), { status: 201 });
+  };
+
+  // Primary Gmail Apps Script succeeds without touching Brevo
+  const gRes = await sendEmail({
+    to: 'broker@zurich.ch',
+    subject: 'Quick question',
+    text: 'Hi team',
+    fromName: 'Sanuj',
+    fromEmail: 'sanuj@gmail.com',
+    dryRun: false
+  });
+  assert.equal(gRes.status, 'sent');
+  assert.equal(gRes.messageId, 'gas-777');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.secret, 'relay-secret-999');
+
+  // If Gmail script hits quota, seamlessly falls over to Brevo
+  const fRes = await sendEmail({
+    to: 'broker2@zurich.ch',
+    subject: 'Quick question',
+    text: 'Hi team',
+    fromName: 'Sanuj',
+    fromEmail: 'sanuj@gmail.com',
+    dryRun: false
+  });
+  assert.equal(fRes.status, 'sent');
+  assert.equal(fRes.messageId, '<brevo-fallback@relay>');
+  assert.equal(calls.length, 3);
+});
+
 
 
